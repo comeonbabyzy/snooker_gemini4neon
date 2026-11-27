@@ -2069,8 +2069,6 @@
       }
     }
 
-    let canopyGroup = null;
-
     function buildArenaAndLights() {
       const floorCanvas = document.createElement('canvas');
       floorCanvas.width = 512;
@@ -2094,27 +2092,6 @@
       floor.position.y = SPEC.floorY;
       floor.receiveShadow = true;
       scene.add(floor);
-
-      canopyGroup = new THREE.Group();
-      canopyGroup.position.set(0, 1.85, 0);
-      const canopyFrame = new THREE.Mesh(
-        new THREE.BoxGeometry(1.18, 0.09, 3.08),
-        new THREE.MeshStandardMaterial({ color: 0x161a20, roughness: 0.5, metalness: 0.4 })
-      );
-      canopyGroup.add(canopyFrame);
-      const diffuser = new THREE.Mesh(new THREE.PlaneGeometry(1.06, 2.94), new THREE.MeshBasicMaterial({ color: 0xfffaf0 }));
-      diffuser.rotation.x = Math.PI / 2;
-      diffuser.position.y = -0.046;
-      canopyGroup.add(diffuser);
-      const rodGeo = new THREE.CylinderGeometry(0.006, 0.006, 2.0, 8);
-      for (const rx of [-0.48, 0.48]) {
-        for (const rz of [-1.25, 1.25]) {
-          const rod = new THREE.Mesh(rodGeo, brassMaterial);
-          rod.position.set(rx, 1.04, rz);
-          canopyGroup.add(rod);
-        }
-      }
-      scene.add(canopyGroup);
 
       scene.add(new THREE.AmbientLight(0xdce6f2, 0.36));
       scene.add(new THREE.HemisphereLight(0xfffcf2, 0x151a22, 0.38));
@@ -4079,12 +4056,6 @@
       }
 
       controls.update();
-
-      // 俯视高空时自动隐藏顶灯避免遮挡
-      if (canopyGroup) {
-        const horizDist = Math.hypot(camera.position.x, camera.position.z);
-        canopyGroup.visible = !(camera.position.y > 1.72 && horizDist < 2.2);
-      }
 
       updateCueAndAimVisuals(dt);
       updateDimensionLabels();
