@@ -130,7 +130,7 @@ export function createClothBumpTexture() {
   return tex;
 }
 
-export function createMahoganyTexture() {
+export function createMahoganyTexture(renderer = null) {
   const cw = 1024;
   const ch = 512;
   const canvas = document.createElement('canvas');
@@ -239,7 +239,7 @@ export function createBrassPlaqueTexture() {
 
 export function createSharedMaterials(renderer = null) {
   const clothBumpTex = createClothBumpTexture();
-  const woodTex = createMahoganyTexture();
+  const woodTex = createMahoganyTexture(renderer);
   const contactShadowTex = createContactShadowTexture();
   const cueBallTex = createCueBallTexture();
   
