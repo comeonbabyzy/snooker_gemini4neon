@@ -879,7 +879,7 @@ function updateCamModeUI() {
   const hintEl = document.querySelector('.hint-line');
   if (hintEl) {
     hintEl.textContent = activeCamMode === 'aim'
-      ? '瞄准视角：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift 0.01°精瞄）· Alt+↑↓←→调击球点 · 空格/拉杆出杆'
+      ? '瞄准视角：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰高低）· Alt+↑↓←→调击球点 · 空格/拉杆出杆'
       : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面或球快速瞄准 · 按 0 返回瞄准视角';
   }
 }
@@ -911,7 +911,7 @@ function snapCameraBehindCue(smooth = true, preserveView = false) {
     ? THREE.MathUtils.clamp(curHoriz, 0.55, 2.2)
     : 1.02;
   const elev = (preserveView && activeCamMode === 'aim')
-    ? THREE.MathUtils.clamp(camera.position.y, 0.18, 1.15)
+    ? THREE.MathUtils.clamp(camera.position.y, 0.055, 1.15)
     : 0.34;
   const toPos = new THREE.Vector3(
     cueBall.x - Math.cos(game.aimAngle) * dist,
@@ -1277,6 +1277,25 @@ function syncAimCameraToAngle() {
   }
 }
 
+// 调整瞄准视角的俯仰高低（deltaPolar < 0 抬高视角，> 0 压低身子贴近球杆）
+function adjustAimElevation(deltaPolar) {
+  if (activeCamMode !== 'aim' || camAnim || !cueBall || cueBall.state !== 'ACTIVE') return;
+  controls.target.set(cueBall.x, SPEC.ballRadius + 0.015, cueBall.z);
+  const offset = camera.position.clone().sub(controls.target);
+  const radius = offset.length();
+  if (radius < 0.1) return;
+  const curHoriz = Math.hypot(offset.x, offset.z);
+  const curPolar = Math.atan2(curHoriz, offset.y);
+  const nextPolar = THREE.MathUtils.clamp(curPolar + deltaPolar, 0.22, Math.PI * 0.492);
+  const nextHoriz = radius * Math.sin(nextPolar);
+  const nextY = controls.target.y + radius * Math.cos(nextPolar);
+  camera.position.set(
+    controls.target.x - Math.cos(game.aimAngle) * nextHoriz,
+    nextY,
+    controls.target.z - Math.sin(game.aimAngle) * nextHoriz
+  );
+}
+
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
   if (!keysDown.has(e.code)) {
@@ -1302,9 +1321,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Shift + 上/下方向键阻止页面滚动
-  if (isAimTurn && isShift && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+  // 瞄准视角下 Shift + ↑/↓：抬高或压低瞄准视角（压低身子）
+  if (isAimTurn && activeCamMode === 'aim' && isShift && !isAlt && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
     e.preventDefault();
+    if (!e.repeat) {
+      aimSource = 'keyboard';
+      adjustAimElevation(e.code === 'ArrowUp' ? -0.025 : 0.025);
+    }
+    return;
   }
 
   const isLeftKey = e.code === 'KeyA' || (!isAlt && e.code === 'ArrowLeft');
@@ -1686,6 +1710,18 @@ function animate(now) {
       if (sxDir !== 0 || syDir !== 0) {
         const sLen = Math.hypot(sxDir, syDir);
         adjustSpin((sxDir / sLen) * 1.35 * dt, (syDir / sLen) * 1.35 * dt);
+      }
+    }
+
+    // 瞄准视角下 Shift + ↑/↓ 长按平滑抬高/压低视角
+    if (fine && !altHeld && activeCamMode === 'aim') {
+      const elevHoldDelay = 140;
+      let elevDir = 0;
+      if (keysDown.has('ArrowUp') && now - (keyPressTime.get('ArrowUp') ?? Infinity) >= elevHoldDelay) elevDir -= 1;
+      if (keysDown.has('ArrowDown') && now - (keyPressTime.get('ArrowDown') ?? Infinity) >= elevHoldDelay) elevDir += 1;
+      if (elevDir !== 0) {
+        aimSource = 'keyboard';
+        adjustAimElevation(elevDir * 0.75 * dt);
       }
     }
 
