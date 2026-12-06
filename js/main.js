@@ -47,7 +47,7 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.075;
 controls.minDistance = 0.24;
-controls.maxDistance = 9.0;
+controls.maxDistance = 11.0;
 controls.maxPolarAngle = Math.PI * 0.495;
 controls.target.set(0.145, 0.03, SPOTS.baulkZ + 0.085);
 controls.update();
@@ -113,6 +113,7 @@ const {
   cueDeflectLine,
   cueDeflectLineGeo,
   dZoneHighlight,
+  selectedTargetRing,
   coachGroup,
   coachElements
 } = createCueAndAssistVisuals(scene, brassMaterial, renderer);
@@ -369,9 +370,10 @@ const game = {
   spinX: 0,                 // -1 (左塞) .. +1 (右塞)
   spinY: 0,                 // -1 (低杆缩杆) .. +1 (高杆跟进)
   showAimLine: true,
+  selectedTargetBallId: null, // 瞄准视角下单击锁定的目标球 id
 
   // 出杆动画状态
-  strikeAnim: { active: false, progress: 0, power: 0, startPull: 0 },
+  strikeAnim: { active: false, waitForCam: false, waitElapsed: 0, progress: 0, power: 0, startPull: 0 },
   // AI 状态
   aiTimer: 0,
   aiPlan: null,
@@ -460,6 +462,7 @@ function showToast(msg, type = 'info', duration = 2600) {
 
 // 结算一杆结束后全部球静止时的 WPBSA 规则判定
 function evaluateShotOutcome() {
+  resetSpin(); // 每次击球完毕后将击球点复位至中点
   const pocketed = shotTracker.pocketedBalls;
   const firstHit = shotTracker.firstHitBall;
   const cueInOff = pocketed.includes(cueBall);
@@ -721,9 +724,13 @@ function prepareNextTurn() {
   }
 
   game.phase = 'AIMING';
+  game.selectedTargetBallId = null;
   // 智能把球杆默认朝向一颗较佳的合法目标球，减少玩家大幅转视角麻烦
   autoPointToBestTarget();
-  if (activeCamMode === 'aim') {
+  if (activeCamMode === 'aim' || autoReturnToAim) {
+    activeCamMode = 'aim';
+    autoReturnToAim = false;
+    updateCamModeUI();
     snapCameraBehindCue(true);
   }
   updateScoreboardUI();
@@ -746,13 +753,20 @@ function autoPointToBestTarget() {
 }
 
 
-// 执行正式出杆动作（先播放丝滑球杆向前击球动画，触球瞬间赋予物理初速与旋转！）
+// 执行正式出杆动作（击打前先切至球杆方向全桌转播视角，相机到位后再丝滑出杆）
 function executeStrike(power) {
   if (power < 0.03) return;
   coach.clearVisuals();
+  game.selectedTargetBallId = null;
+  if (activeCamMode === 'aim') {
+    autoReturnToAim = true;
+  }
+  const needWaitCam = switchToShotBroadcastView();
   game.phase = 'STRIKING';
   game.strikeAnim = {
     active: true,
+    waitForCam: needWaitCam,
+    waitElapsed: 0,
     progress: 0,
     power: Math.min(1, power),
     startPull: 0.035 + power * 0.28
@@ -783,6 +797,7 @@ function applyCueImpulse(power) {
 let activeCamMode = 'aim';
 let camAnim = null;
 let isOrbitDragging = false;
+let autoReturnToAim = false; // 击球时自动切至转播视角，结束后恢复瞄准视角
 
 const CAMERA_PRESETS = {
   classic: { pos: new THREE.Vector3(2.38, 1.82, 2.86), target: new THREE.Vector3(0, -0.05, 0.05) },
@@ -793,11 +808,111 @@ const CAMERA_PRESETS = {
   middle:  { pos: new THREE.Vector3(0.44, 0.36, 0.32),  target: new THREE.Vector3(SPEC.halfW + 0.025, 0.01, 0) }
 };
 
-function snapCameraBehindCue(smooth = true) {
+// 根据当前球杆瞄准方向计算转播视角机位：从球杆后方朝击球方向看全整张球桌
+function computeBroadcastView(aimAngle) {
+  const hx = SPEC.halfOuterX + 0.08;
+  const hz = SPEC.halfOuterZ + 0.08;
+  const yMin = -0.02;
+  const yMax = SPEC.railTopHeight + 0.04;
+  const corners = [
+    [-hx, yMin, -hz], [hx, yMin, -hz], [-hx, yMin, hz], [hx, yMin, hz],
+    [-hx, yMax, -hz], [hx, yMax, -hz], [-hx, yMax, hz], [hx, yMax, hz]
+  ];
+
+  const dx = Math.cos(aimAngle);
+  const dz = Math.sin(aimAngle);
+  const pitch = 0.62; // 约 35.5° 俯角，兼顾球桌纵深与全场视野
+  const cosP = Math.cos(pitch);
+  const sinP = Math.sin(pitch);
+
+  const forward = new THREE.Vector3(dx * cosP, -sinP, dz * cosP);
+  const right = new THREE.Vector3(-dz, 0, dx);
+  const camUp = new THREE.Vector3(dx * sinP, cosP, dz * sinP);
+
+  const tanHalfV = Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
+  const tanHalfH = tanHalfV * camera.aspect;
+  const fillX = 0.86;
+  const fillY = 0.78;
+
+  const evalShift = (s) => {
+    const tx = dx * s;
+    const ty = 0.02;
+    const tz = dz * s;
+    let maxDH = 0;
+    let maxDTop = 0;
+    let maxDBot = 0;
+    for (const [px, py, pz] of corners) {
+      const relX = px - tx;
+      const relY = py - ty;
+      const relZ = pz - tz;
+      const xc = relX * right.x + relZ * right.z;
+      const yc = relX * camUp.x + relY * camUp.y + relZ * camUp.z;
+      const zc0 = relX * forward.x + relY * forward.y + relZ * forward.z;
+      maxDH = Math.max(maxDH, Math.abs(xc) / (tanHalfH * fillX) - zc0);
+      if (yc > 0) maxDTop = Math.max(maxDTop, yc / (tanHalfV * fillY) - zc0);
+      if (yc < 0) maxDBot = Math.max(maxDBot, (-yc) / (tanHalfV * fillY) - zc0);
+    }
+    return { maxDH, maxDTop, maxDBot };
+  };
+
+  let lo = -1.6;
+  let hi = 0.4;
+  for (let i = 0; i < 20; i++) {
+    const mid = (lo + hi) * 0.5;
+    const res = evalShift(mid);
+    if (res.maxDBot > res.maxDTop) hi = mid;
+    else lo = mid;
+  }
+
+  const s = (lo + hi) * 0.5;
+  const res = evalShift(s);
+  const dist = Math.min(controls.maxDistance - 0.5, Math.max(res.maxDH, res.maxDTop, res.maxDBot, 3.2));
+  const target = new THREE.Vector3(dx * s, 0.02, dz * s);
+  const pos = target.clone().addScaledVector(forward, -dist);
+  return { pos, target };
+}
+
+function updateCamModeUI() {
+  document.querySelectorAll('[data-cam]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.cam === activeCamMode);
+  });
+  const hintEl = document.querySelector('.hint-line');
+  if (hintEl) {
+    hintEl.textContent = activeCamMode === 'aim'
+      ? '瞄准视角：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰高低）· Alt+↑↓←→调击球点 · 空格/拉杆出杆'
+      : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面或球快速瞄准 · 按 0 返回瞄准视角';
+  }
+}
+
+// 击打时自动切入从球杆方向向外看的转播视角，保留 autoReturnToAim 状态
+function switchToShotBroadcastView() {
+  const view = computeBroadcastView(game.aimAngle);
+  activeCamMode = 'tv';
+  updateCamModeUI();
+  if (camera.position.distanceTo(view.pos) < 0.08 && controls.target.distanceTo(view.target) < 0.08) {
+    return false;
+  }
+  camAnim = {
+    startTime: performance.now(),
+    duration: 460,
+    fromPos: camera.position.clone(),
+    toPos: view.pos,
+    fromTarget: controls.target.clone(),
+    toTarget: view.target
+  };
+  return true;
+}
+
+function snapCameraBehindCue(smooth = true, preserveView = false) {
   if (!cueBall || cueBall.state !== 'ACTIVE') return;
   aimSource = 'keyboard';
-  const dist = 1.02;
-  const elev = 0.34;
+  const curHoriz = Math.hypot(camera.position.x - cueBall.x, camera.position.z - cueBall.z);
+  const dist = (preserveView && activeCamMode === 'aim')
+    ? THREE.MathUtils.clamp(curHoriz, 0.55, 2.2)
+    : 1.02;
+  const elev = (preserveView && activeCamMode === 'aim')
+    ? THREE.MathUtils.clamp(camera.position.y, 0.055, 1.15)
+    : 0.34;
   const toPos = new THREE.Vector3(
     cueBall.x - Math.cos(game.aimAngle) * dist,
     elev,
@@ -811,6 +926,25 @@ function snapCameraBehindCue(smooth = true) {
     controls.update();
     return;
   }
+  if (preserveView && curHoriz > 0.05) {
+    // 瞄准视角单击切球时绕母球做最短圆弧插值，避免穿过母球
+    const fromAngle = Math.atan2(cueBall.z - camera.position.z, cueBall.x - camera.position.x);
+    const deltaAngle = Math.atan2(Math.sin(game.aimAngle - fromAngle), Math.cos(game.aimAngle - fromAngle));
+    camAnim = {
+      orbitCue: true,
+      startTime: performance.now(),
+      duration: THREE.MathUtils.clamp(280 + Math.abs(deltaAngle) * 140, 300, 620),
+      fromAngle,
+      deltaAngle,
+      fromHorizDist: curHoriz,
+      toHorizDist: dist,
+      fromY: camera.position.y,
+      toY: elev,
+      fromTarget: controls.target.clone(),
+      toTarget
+    };
+    return;
+  }
   camAnim = {
     startTime: performance.now(),
     duration: 520,
@@ -822,9 +956,21 @@ function snapCameraBehindCue(smooth = true) {
 }
 
 function flyToPreset(key) {
+  if (key !== 'baulkPlace') autoReturnToAim = false;
   if (key === 'aim') {
     activeCamMode = 'aim';
     snapCameraBehindCue(true);
+  } else if (key === 'tv') {
+    activeCamMode = 'tv';
+    const view = computeBroadcastView(game.aimAngle);
+    camAnim = {
+      startTime: performance.now(),
+      duration: 620,
+      fromPos: camera.position.clone(),
+      toPos: view.pos,
+      fromTarget: controls.target.clone(),
+      toTarget: view.target
+    };
   } else {
     const preset = CAMERA_PRESETS[key];
     if (!preset) return;
@@ -838,15 +984,7 @@ function flyToPreset(key) {
       toTarget: preset.target.clone()
     };
   }
-  document.querySelectorAll('[data-cam]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.cam === activeCamMode);
-  });
-  const hintEl = document.querySelector('.hint-line');
-  if (hintEl) {
-    hintEl.textContent = activeCamMode === 'aim'
-      ? '瞄准视角：左键拖转即瞄准 · A/D 或 ←/→ 微调（Shift 精瞄）· 右侧拉杆或按住空格蓄力松手出杆 · 滚轮缩放视角'
-      : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面目标方向快速瞄准 · 按 0 返回瞄准视角';
-  }
+  updateCamModeUI();
 }
 
 let aimSource = 'mouse'; // 'mouse' | 'keyboard'，防止阻尼反算覆盖键盘超精细瞄准角
@@ -876,9 +1014,57 @@ function projectPointerToTable(clientX, clientY) {
   return raycaster.ray.intersectPlane(tablePlane, hitPoint);
 }
 
-// D 区摆球鼠标交互
+const projVec = new THREE.Vector3();
+
+// 拾取鼠标位置对应的目标球（先精确 Raycast 球体，再做屏幕像素容错，排除母球）
+function pickTargetBallAtPointer(clientX, clientY) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointerNDC, camera);
+
+  const activeMeshes = [];
+  for (const b of balls) {
+    if (b.state === 'ACTIVE') activeMeshes.push(b.mesh);
+  }
+  const hits = raycaster.intersectObjects(activeMeshes, false);
+  if (hits.length > 0) {
+    const hitBall = balls.find((b) => b.mesh === hits[0].object);
+    if (!hitBall || hitBall === cueBall) return null;
+    return hitBall;
+  }
+
+  let bestBall = null;
+  let bestDist = 18;
+  for (const b of balls) {
+    if (b === cueBall || b.state !== 'ACTIVE') continue;
+    projVec.set(b.x, b.y, b.z).project(camera);
+    if (projVec.z > 1) continue;
+    const sx = rect.left + (projVec.x * 0.5 + 0.5) * rect.width;
+    const sy = rect.top + (-projVec.y * 0.5 + 0.5) * rect.height;
+    const dPx = Math.hypot(sx - clientX, sy - clientY);
+    if (dPx < bestDist) {
+      bestDist = dPx;
+      bestBall = b;
+    }
+  }
+  return bestBall;
+}
+
+// D 区摆球与瞄准悬停鼠标交互
 renderer.domElement.addEventListener('pointermove', (e) => {
-  if (game.phase !== 'PLACE_CUE') return;
+  if (game.phase !== 'PLACE_CUE') {
+    const isHumanAim = game.phase === 'AIMING' && activeCamMode === 'aim'
+      && (game.mode !== 'ai' || game.currentPlayer === 0)
+      && !isOrbitDragging && !draggingPower && !draggingSpin;
+    if (isHumanAim) {
+      renderer.domElement.style.cursor = pickTargetBallAtPointer(e.clientX, e.clientY) ? 'pointer' : '';
+    } else {
+      renderer.domElement.style.cursor = '';
+    }
+    return;
+  }
+  renderer.domElement.style.cursor = '';
   if (game.mode === 'ai' && game.currentPlayer === 1) return;
   if (!projectPointerToTable(e.clientX, e.clientY)) return;
 
@@ -915,14 +1101,42 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   if (game.phase === 'PLACE_CUE') {
     if (game.mode === 'ai' && game.currentPlayer === 1) return;
     confirmDZonePlacement();
-  } else if (game.phase === 'AIMING' && activeCamMode !== 'aim') {
-    // 在宏观/俯视视角下，直接点击台面目标球或某方向即可快速朝该方向瞄准！
+  } else if (game.phase === 'AIMING') {
     if (game.mode === 'ai' && game.currentPlayer === 1) return;
-    if (projectPointerToTable(e.clientX, e.clientY)) {
-      const dx = hitPoint.x - cueBall.x;
-      const dz = hitPoint.z - cueBall.z;
-      if (Math.hypot(dx, dz) > 0.03) {
-        game.aimAngle = Math.atan2(dz, dx);
+    if (activeCamMode === 'aim') {
+      // 瞄准视角下单击任意球：将该球设为目标球并绕母球平滑转换视角
+      const clickedBall = pickTargetBallAtPointer(e.clientX, e.clientY);
+      if (clickedBall && cueBall && cueBall.state === 'ACTIVE') {
+        const dx = clickedBall.x - cueBall.x;
+        const dz = clickedBall.z - cueBall.z;
+        if (Math.hypot(dx, dz) > 0.01) {
+          game.aimAngle = Math.atan2(dz, dx);
+          game.selectedTargetBallId = clickedBall.id;
+          snapCameraBehindCue(true, true);
+          const bName = BALL_INFO[clickedBall.type].name;
+          const warn = isLegalTargetBall(clickedBall)
+            ? ''
+            : `（当前应打${getTargetMeta().text.replace('目标：', '')}）`;
+          showToast(`已切换目标球：${bName}${warn}`, isLegalTargetBall(clickedBall) ? 'info' : 'foul', 1800);
+        }
+      }
+    } else {
+      // 在宏观/俯视视角下，直接点击球或台面方向即可快速朝该方向瞄准！
+      const clickedBall = pickTargetBallAtPointer(e.clientX, e.clientY);
+      if (clickedBall && cueBall && cueBall.state === 'ACTIVE') {
+        const dx = clickedBall.x - cueBall.x;
+        const dz = clickedBall.z - cueBall.z;
+        if (Math.hypot(dx, dz) > 0.01) {
+          game.aimAngle = Math.atan2(dz, dx);
+          game.selectedTargetBallId = clickedBall.id;
+        }
+      } else if (projectPointerToTable(e.clientX, e.clientY)) {
+        const dx = hitPoint.x - cueBall.x;
+        const dz = hitPoint.z - cueBall.z;
+        if (Math.hypot(dx, dz) > 0.03) {
+          game.aimAngle = Math.atan2(dz, dx);
+          game.selectedTargetBallId = null;
+        }
       }
     }
   }
@@ -931,11 +1145,11 @@ renderer.domElement.addEventListener('pointerup', (e) => {
 function confirmDZonePlacement() {
   game.phase = 'AIMING';
   activeCamMode = 'aim';
+  autoReturnToAim = false;
+  game.selectedTargetBallId = null;
   autoPointToBestTarget();
   snapCameraBehindCue(true);
-  document.querySelectorAll('[data-cam]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.cam === 'aim');
-  });
+  updateCamModeUI();
   updateScoreboardUI();
   coach.requestPlan();
   showToast('母球已放好 · 拖动视角瞄准，右侧拉杆或空格出杆', 'info', 2200);
@@ -968,6 +1182,25 @@ function setSpinFromPointer(clientX, clientY) {
   updateSpinUI();
 }
 
+function adjustSpin(dx, dy) {
+  let nx = game.spinX + dx;
+  let ny = game.spinY + dy;
+  const len = Math.hypot(nx, ny);
+  if (len > 1) {
+    nx /= len;
+    ny /= len;
+  }
+  game.spinX = nx;
+  game.spinY = ny;
+  updateSpinUI();
+}
+
+function resetSpin() {
+  game.spinX = 0;
+  game.spinY = 0;
+  updateSpinUI();
+}
+
 spinPad.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   draggingSpin = true;
@@ -979,9 +1212,7 @@ spinPad.addEventListener('pointermove', (e) => {
   setSpinFromPointer(e.clientX, e.clientY);
 });
 spinPad.addEventListener('pointerup', () => { draggingSpin = false; });
-document.getElementById('spin-reset').addEventListener('click', () => {
-  game.spinX = 0; game.spinY = 0; updateSpinUI();
-});
+document.getElementById('spin-reset').addEventListener('click', resetSpin);
 
 // 右侧立式拉杆蓄力槽交互（鼠标按住向下拉蓄力，松手瞬间出杆！）
 const powerTrack = document.getElementById('power-track');
@@ -1046,6 +1277,25 @@ function syncAimCameraToAngle() {
   }
 }
 
+// 调整瞄准视角的俯仰高低（deltaPolar < 0 抬高视角，> 0 压低身子贴近球杆）
+function adjustAimElevation(deltaPolar) {
+  if (activeCamMode !== 'aim' || camAnim || !cueBall || cueBall.state !== 'ACTIVE') return;
+  controls.target.set(cueBall.x, SPEC.ballRadius + 0.015, cueBall.z);
+  const offset = camera.position.clone().sub(controls.target);
+  const radius = offset.length();
+  if (radius < 0.1) return;
+  const curHoriz = Math.hypot(offset.x, offset.z);
+  const curPolar = Math.atan2(curHoriz, offset.y);
+  const nextPolar = THREE.MathUtils.clamp(curPolar + deltaPolar, 0.22, Math.PI * 0.492);
+  const nextHoriz = radius * Math.sin(nextPolar);
+  const nextY = controls.target.y + radius * Math.cos(nextPolar);
+  camera.position.set(
+    controls.target.x - Math.cos(game.aimAngle) * nextHoriz,
+    nextY,
+    controls.target.z - Math.sin(game.aimAngle) * nextHoriz
+  );
+}
+
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
   if (!keysDown.has(e.code)) {
@@ -1054,16 +1304,42 @@ window.addEventListener('keydown', (e) => {
   keysDown.add(e.code);
 
   const isAimTurn = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
-  const isLeftKey = e.code === 'KeyA' || e.code === 'ArrowLeft';
-  const isRightKey = e.code === 'KeyD' || e.code === 'ArrowRight';
+  const isShift = e.shiftKey || keysDown.has('ShiftLeft') || keysDown.has('ShiftRight');
+  const isAlt = e.altKey || keysDown.has('AltLeft') || keysDown.has('AltRight');
+  const isArrow = e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight';
 
-  // 按住 Shift 轻点 A/D 或 ←/→ 时：精准单步微调 0.00035 rad (~0.02°，3米长台仅移 ~1mm!)
+  // Alt + 上下左右方向键：调整击打点（高杆/低杆与左右加塞），不触发瞄准旋转
+  if (isAimTurn && isAlt && isArrow) {
+    e.preventDefault();
+    if (!e.repeat) {
+      const step = 0.08;
+      if (e.code === 'ArrowLeft') adjustSpin(-step, 0);
+      else if (e.code === 'ArrowRight') adjustSpin(step, 0);
+      else if (e.code === 'ArrowUp') adjustSpin(0, step);
+      else if (e.code === 'ArrowDown') adjustSpin(0, -step);
+    }
+    return;
+  }
+
+  // 瞄准视角下 Shift + ↑/↓：抬高或压低瞄准视角（压低身子）
+  if (isAimTurn && activeCamMode === 'aim' && isShift && !isAlt && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+    e.preventDefault();
+    if (!e.repeat) {
+      aimSource = 'keyboard';
+      adjustAimElevation(e.code === 'ArrowUp' ? -0.025 : 0.025);
+    }
+    return;
+  }
+
+  const isLeftKey = e.code === 'KeyA' || (!isAlt && e.code === 'ArrowLeft');
+  const isRightKey = e.code === 'KeyD' || (!isAlt && e.code === 'ArrowRight');
+
+  // 按住 Shift 轻点 A/D 或 ←/→ 时：精准单步微调 0.01°（3米长台仅移 ~0.52mm）
   if (isAimTurn && (isLeftKey || isRightKey)) {
     e.preventDefault();
     aimSource = 'keyboard';
-    const fine = e.shiftKey || keysDown.has('ShiftLeft') || keysDown.has('ShiftRight');
-    if (fine && !e.repeat) {
-      const microStep = 0.00035;
+    if (isShift && !e.repeat) {
+      const microStep = THREE.MathUtils.degToRad(0.01);
       game.aimAngle += isLeftKey ? -microStep : microStep;
       syncAimCameraToAngle();
     }
@@ -1140,21 +1416,20 @@ function startNewFrame() {
   game.targetStage = 'RED';
   game.seqColorIndex = 0;
   game.power = 0;
-  game.spinX = 0;
-  game.spinY = 0;
+  game.selectedTargetBallId = null;
   game.strikeAnim.active = false;
-  updateSpinUI();
+  game.strikeAnim.waitForCam = false;
+  resetSpin();
   updatePowerUI(0);
 
   // 开局母球已放在 D 区标准开球位，直接进入瞄准开球（用户也可随时点“D区摆球”调整）
   game.phase = 'AIMING';
   activeCamMode = 'aim';
+  autoReturnToAim = false;
   // 经典开球瞄准方向：瞄向右侧红球堆底缘
   game.aimAngle = Math.atan2(-1.12 - cueBall.z, 0.11 - cueBall.x);
   snapCameraBehindCue(true);
-  document.querySelectorAll('[data-cam]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.cam === 'aim');
-  });
+  updateCamModeUI();
   updateScoreboardUI();
   coach.requestPlan();
   const modeName = game.mode === 'solo' ? '单人 147 练习' : (game.mode === 'ai' ? '人机大师赛' : '双人对战');
@@ -1259,18 +1534,29 @@ function updateCueAndAimVisuals(dt) {
   cueGroup.visible = showCue;
   aimAssistGroup.visible = showCue && game.phase === 'AIMING' && game.showAimLine && (game.mode !== 'ai' || game.currentPlayer === 0);
 
-  if (!showCue) return;
+  if (!showCue) {
+    selectedTargetRing.visible = false;
+    return;
+  }
 
-  // 计算球杆后撤距离（蓄力拉杆或击球动画）
+  // 计算球杆后撤距离（等待转播视角到位 -> 蓄力拉杆或击球动画）
   let pullBack = 0.032 + game.power * 0.28;
   if (game.phase === 'STRIKING' && game.strikeAnim.active) {
-    game.strikeAnim.progress += dt * 11.5; // 快速干脆的真实出杆加速
-    const p = Math.min(1, game.strikeAnim.progress);
-    const easeOut = 1 - Math.pow(1 - p, 3);
-    pullBack = THREE.MathUtils.lerp(game.strikeAnim.startPull, 0.004, easeOut);
-    if (p >= 1) {
-      game.strikeAnim.active = false;
-      applyCueImpulse(game.strikeAnim.power);
+    if (game.strikeAnim.waitForCam) {
+      game.strikeAnim.waitElapsed += dt;
+      pullBack = game.strikeAnim.startPull;
+      if (!camAnim || game.strikeAnim.waitElapsed >= 0.65) {
+        game.strikeAnim.waitForCam = false;
+      }
+    } else {
+      game.strikeAnim.progress += dt * 11.5; // 快速干脆的真实出杆加速
+      const p = Math.min(1, game.strikeAnim.progress);
+      const easeOut = 1 - Math.pow(1 - p, 3);
+      pullBack = THREE.MathUtils.lerp(game.strikeAnim.startPull, 0.004, easeOut);
+      if (p >= 1) {
+        game.strikeAnim.active = false;
+        applyCueImpulse(game.strikeAnim.power);
+      }
     }
   }
 
@@ -1309,6 +1595,26 @@ function updateCueAndAimVisuals(dt) {
   if (game.showCoach && game.coachPlan && game.phase === 'AIMING') {
     coach.updateAngleDelta();
   }
+
+  // 更新单击选中的目标球高亮光环
+  let showSelectedRing = false;
+  if (game.phase === 'AIMING' && game.selectedTargetBallId && cueBall && cueBall.state === 'ACTIVE') {
+    const sel = balls.find((b) => b.id === game.selectedTargetBallId && b.state === 'ACTIVE');
+    if (sel) {
+      const targetAngle = Math.atan2(sel.z - cueBall.z, sel.x - cueBall.x);
+      const diff = Math.abs(Math.atan2(Math.sin(targetAngle - game.aimAngle), Math.cos(targetAngle - game.aimAngle)));
+      if (diff <= 0.49) {
+        selectedTargetRing.position.set(sel.x, 0.0022, sel.z);
+        selectedTargetRing.material.color.setHex(isLegalTargetBall(sel) ? 0x4ade80 : 0xf59e0b);
+        showSelectedRing = true;
+      } else {
+        game.selectedTargetBallId = null;
+      }
+    } else {
+      game.selectedTargetBallId = null;
+    }
+  }
+  selectedTargetRing.visible = showSelectedRing;
 
   // 更新瞄准预测线与幽灵球
   if (aimAssistGroup.visible) {
@@ -1383,27 +1689,59 @@ function animate(now) {
   const dt = Math.min(0.05, (now - prevTime) * 0.001);
   prevTime = now;
 
-  // 1. 键盘微调瞄准角、Shift 超精细鼠标/键盘降速与空格蓄力
+  // 1. 键盘微调瞄准角、Shift 超精细鼠标/键盘降速、Alt+方向键调击球点与空格蓄力
   const isHumanAiming = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
   const fine = keysDown.has('ShiftLeft') || keysDown.has('ShiftRight');
+  const altHeld = keysDown.has('AltLeft') || keysDown.has('AltRight');
 
   // 按住 Shift 拖动鼠标时灵敏度同步降为 1/10，实现鼠标丝滑超精细长台瞄准！
   controls.rotateSpeed = (isHumanAiming && activeCamMode === 'aim' && fine) ? 0.08 : 0.78;
 
   if (isHumanAiming) {
-    // 普通旋转 0.45 rad/s (~25.8°/s)；Shift 连续超精细仅 0.015 rad/s (~0.86°/s)，轻点则单步 0.02° (~1mm @ 3m)
-    const rotSpeed = fine ? 0.015 : 0.45;
+    // Alt + 上下左右方向键长按平滑调整击打点
+    if (altHeld) {
+      const spinHoldDelay = 160;
+      let sxDir = 0;
+      let syDir = 0;
+      if (keysDown.has('ArrowLeft') && now - (keyPressTime.get('ArrowLeft') ?? Infinity) >= spinHoldDelay) sxDir -= 1;
+      if (keysDown.has('ArrowRight') && now - (keyPressTime.get('ArrowRight') ?? Infinity) >= spinHoldDelay) sxDir += 1;
+      if (keysDown.has('ArrowUp') && now - (keyPressTime.get('ArrowUp') ?? Infinity) >= spinHoldDelay) syDir += 1;
+      if (keysDown.has('ArrowDown') && now - (keyPressTime.get('ArrowDown') ?? Infinity) >= spinHoldDelay) syDir -= 1;
+      if (sxDir !== 0 || syDir !== 0) {
+        const sLen = Math.hypot(sxDir, syDir);
+        adjustSpin((sxDir / sLen) * 1.35 * dt, (syDir / sLen) * 1.35 * dt);
+      }
+    }
+
+    // 瞄准视角下 Shift + ↑/↓ 长按平滑抬高/压低视角
+    if (fine && !altHeld && activeCamMode === 'aim') {
+      const elevHoldDelay = 140;
+      let elevDir = 0;
+      if (keysDown.has('ArrowUp') && now - (keyPressTime.get('ArrowUp') ?? Infinity) >= elevHoldDelay) elevDir -= 1;
+      if (keysDown.has('ArrowDown') && now - (keyPressTime.get('ArrowDown') ?? Infinity) >= elevHoldDelay) elevDir += 1;
+      if (elevDir !== 0) {
+        aimSource = 'keyboard';
+        adjustAimElevation(elevDir * 0.75 * dt);
+      }
+    }
+
+    // 普通旋转 0.45 rad/s (~25.8°/s)；Shift 连续超精细 0.45°/s，轻点则单步 0.01°
+    const rotSpeed = fine ? THREE.MathUtils.degToRad(0.45) : 0.45;
     const holdDelay = fine ? 170 : 0; // Shift 下轻点 170ms 内只执行单步微调，长按才平滑连续旋转
     let angleDelta = 0;
 
-    const leftActive = keysDown.has('KeyA') || keysDown.has('ArrowLeft');
-    const rightActive = keysDown.has('KeyD') || keysDown.has('ArrowRight');
+    const leftActive = keysDown.has('KeyA') || (!altHeld && keysDown.has('ArrowLeft'));
+    const rightActive = keysDown.has('KeyD') || (!altHeld && keysDown.has('ArrowRight'));
     if (leftActive) {
-      const t0 = Math.min(keyPressTime.get('KeyA') ?? Infinity, keyPressTime.get('ArrowLeft') ?? Infinity);
+      const t0 = altHeld
+        ? (keyPressTime.get('KeyA') ?? Infinity)
+        : Math.min(keyPressTime.get('KeyA') ?? Infinity, keyPressTime.get('ArrowLeft') ?? Infinity);
       if (now - t0 >= holdDelay) angleDelta -= rotSpeed * dt;
     }
     if (rightActive) {
-      const t0 = Math.min(keyPressTime.get('KeyD') ?? Infinity, keyPressTime.get('ArrowRight') ?? Infinity);
+      const t0 = altHeld
+        ? (keyPressTime.get('KeyD') ?? Infinity)
+        : Math.min(keyPressTime.get('KeyD') ?? Infinity, keyPressTime.get('ArrowRight') ?? Infinity);
       if (now - t0 >= holdDelay) angleDelta += rotSpeed * dt;
     }
 
@@ -1470,8 +1808,20 @@ function animate(now) {
   if (camAnim) {
     const t = Math.min((now - camAnim.startTime) / camAnim.duration, 1);
     const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-    camera.position.lerpVectors(camAnim.fromPos, camAnim.toPos, ease);
-    controls.target.lerpVectors(camAnim.fromTarget, camAnim.toTarget, ease);
+    if (camAnim.orbitCue) {
+      const angle = camAnim.fromAngle + camAnim.deltaAngle * ease;
+      const hDist = THREE.MathUtils.lerp(camAnim.fromHorizDist, camAnim.toHorizDist, ease);
+      const y = THREE.MathUtils.lerp(camAnim.fromY, camAnim.toY, ease);
+      controls.target.lerpVectors(camAnim.fromTarget, camAnim.toTarget, ease);
+      camera.position.set(
+        controls.target.x - Math.cos(angle) * hDist,
+        y,
+        controls.target.z - Math.sin(angle) * hDist
+      );
+    } else {
+      camera.position.lerpVectors(camAnim.fromPos, camAnim.toPos, ease);
+      controls.target.lerpVectors(camAnim.fromTarget, camAnim.toTarget, ease);
+    }
     if (t >= 1) camAnim = null;
   }
 

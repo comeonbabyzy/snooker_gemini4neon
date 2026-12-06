@@ -423,6 +423,16 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
   dZoneHighlight.position.set(0, 0.0018, SPOTS.baulkZ);
   dZoneHighlight.visible = false;
   scene.add(dZoneHighlight);
+
+  // 单击选中目标球时的台面高亮光环
+  const selectedTargetRing = new THREE.Mesh(
+    new THREE.RingGeometry(SPEC.ballRadius * 1.15, SPEC.ballRadius * 1.44, 40),
+    new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.9, side: THREE.DoubleSide })
+  );
+  selectedTargetRing.rotation.x = -Math.PI / 2;
+  selectedTargetRing.position.y = 0.0022;
+  selectedTargetRing.visible = false;
+  scene.add(selectedTargetRing);
   
 
   buildCueStick();
@@ -502,6 +512,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     cueDeflectLine,
     cueDeflectLineGeo,
     dZoneHighlight,
+    selectedTargetRing,
     coachGroup,
     coachElements: {
       coachAimLine,
