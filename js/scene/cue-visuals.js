@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { MM, SPEC, SPOTS } from '../constants.js';
+import { MM, SPEC, SPOTS, CORNER_STRAIGHT_STOP, MIDDLE_STRAIGHT_STOP } from '../constants.js';
 
 export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null) {
   // =========================================================================
@@ -385,6 +385,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     opacity: 0.85
   });
   const aimMainLine = new THREE.Line(aimMainLineGeo, aimMainLineMat);
+  aimMainLine.frustumCulled = false;
   aimAssistGroup.add(aimMainLine);
   
   const ghostBall = new THREE.Mesh(
@@ -405,6 +406,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     targetDirLineGeo,
     new THREE.LineBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.92 })
   );
+  targetDirLine.frustumCulled = false;
   aimAssistGroup.add(targetDirLine);
   
   const cueDeflectLineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
@@ -412,6 +414,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     cueDeflectLineGeo,
     new THREE.LineBasicMaterial({ color: 0x60a5fa, transparent: true, opacity: 0.65 })
   );
+  cueDeflectLine.frustumCulled = false;
   aimAssistGroup.add(cueDeflectLine);
   
   // D 区摆球高亮半圆指示贴片
@@ -447,6 +450,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     coachAimLineGeo,
     new THREE.LineDashedMaterial({ color: 0x22d3ee, dashSize: 0.03, gapSize: 0.018, transparent: true, opacity: 0.9 })
   );
+  coachAimLine.frustumCulled = false;
   coachGroup.add(coachAimLine);
 
   const coachGhostRing = new THREE.Mesh(
@@ -468,6 +472,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     coachPotLineGeo,
     new THREE.LineBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.78 })
   );
+  coachPotLine.frustumCulled = false;
   coachGroup.add(coachPotLine);
 
   const coachCuePathGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
@@ -475,6 +480,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     coachCuePathGeo,
     new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.92 })
   );
+  coachCuePathLine.frustumCulled = false;
   coachGroup.add(coachCuePathLine);
 
   const coachRestRing = new THREE.Mesh(
@@ -498,6 +504,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     coachNextLineGeo,
     new THREE.LineDashedMaterial({ color: 0xc084fc, dashSize: 0.035, gapSize: 0.022, transparent: true, opacity: 0.75 })
   );
+  coachNextLine.frustumCulled = false;
   coachGroup.add(coachNextLine);
 
   return {
@@ -568,4 +575,83 @@ export function traceAimRay(balls, cueBall, startX, startZ, dirX, dirZ) {
     gz: startZ + dirZ * bestT,
     hitBall
   };
+}
+
+// 追踪目标球/母球预测轨迹（支持碰库截断 + 吃库反弹预览，袋口区域不误反弹）
+export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, lineY, maxBounces = 1) {
+  const R = SPEC.ballRadius;
+  const minX = -SPEC.halfW + R;
+  const maxX = SPEC.halfW - R;
+  const minZ = -SPEC.halfL + R;
+  const maxZ = SPEC.halfL - R;
+  const xStraightLimit = SPEC.halfW - CORNER_STRAIGHT_STOP;
+  const zCornerLimit = SPEC.halfL - CORNER_STRAIGHT_STOP;
+  const zMiddleLimit = MIDDLE_STRAIGHT_STOP;
+
+  const pts = [new THREE.Vector3(startX, lineY, startZ)];
+  let cx = startX;
+  let cz = startZ;
+  let vx = dirX;
+  let vz = dirZ;
+  let rem = maxLen;
+
+  for (let bounce = 0; bounce <= maxBounces && rem > 1e-4; bounce++) {
+    let tWall = Infinity;
+    let hitAxis = null;
+
+    if (vx > 1e-6) {
+      const t = Math.max(0, (maxX - cx) / vx);
+      if (t < tWall) { tWall = t; hitAxis = 'x'; }
+    } else if (vx < -1e-6) {
+      const t = Math.max(0, (minX - cx) / vx);
+      if (t < tWall) { tWall = t; hitAxis = 'x'; }
+    }
+
+    if (vz > 1e-6) {
+      const t = Math.max(0, (maxZ - cz) / vz);
+      if (t < tWall) { tWall = t; hitAxis = 'z'; }
+    } else if (vz < -1e-6) {
+      const t = Math.max(0, (minZ - cz) / vz);
+      if (t < tWall) { tWall = t; hitAxis = 'z'; }
+    }
+
+    if (!hitAxis || tWall >= rem) {
+      pts.push(new THREE.Vector3(cx + vx * rem, lineY, cz + vz * rem));
+      break;
+    }
+
+    const hx = cx + vx * tWall;
+    const hz = cz + vz * tWall;
+
+    // 检查命中点是否位于平直库边段（袋口区域只做短延伸截断，不误反弹）
+    const hitsStraightCushion =
+      hitAxis === 'x'
+        ? (Math.abs(hz) >= zMiddleLimit && Math.abs(hz) <= zCornerLimit)
+        : (Math.abs(hx) <= xStraightLimit);
+
+    if (!hitsStraightCushion) {
+      const pocketExtra = Math.min(rem, tWall + 0.045);
+      pts.push(new THREE.Vector3(cx + vx * pocketExtra, lineY, cz + vz * pocketExtra));
+      break;
+    }
+
+    if (tWall > 1e-4) {
+      pts.push(new THREE.Vector3(hx, lineY, hz));
+    }
+
+    cx = hx;
+    cz = hz;
+    rem -= tWall;
+
+    if (bounce === maxBounces) break;
+
+    if (hitAxis === 'x') vx = -vx;
+    else vz = -vz;
+  }
+
+  if (pts.length < 2) {
+    pts.push(new THREE.Vector3(cx + vx * Math.min(rem, 0.01), lineY, cz + vz * Math.min(rem, 0.01)));
+  }
+
+  return pts;
 }

@@ -16,7 +16,7 @@ import {
   createSharedMaterials
 } from './scene/textures.js';
 import { buildSnookerTable, createTableOverlays } from './scene/table.js';
-import { createCueAndAssistVisuals, traceAimRay } from './scene/cue-visuals.js';
+import { createCueAndAssistVisuals, traceAimRay, traceCushionPreviewPath } from './scene/cue-visuals.js';
 import { computeOpponentAIShot } from './ai/coach-planner.js';
 import { createCoachController } from './ai/coach-ui.js';
 
@@ -1634,7 +1634,7 @@ function updateCueAndAimVisuals(dt) {
       const legal = isLegalTargetBall(hit.hitBall);
       ghostRing.material.color.setHex(legal ? 0x4ade80 : 0xf87171);
 
-      // 目标球前进方向预测线
+      // 目标球前进方向预测线（支持碰库截断与吃库反弹预览）
       const nx = hit.hitBall.x - hit.gx;
       const nz = hit.hitBall.z - hit.gz;
       const nLen = Math.hypot(nx, nz) || 1;
@@ -1642,23 +1642,21 @@ function updateCueAndAimVisuals(dt) {
       const previewLen = 0.42;
 
       targetDirLine.material.color.setHex(legal ? 0x4ade80 : 0xf87171);
-      targetDirLineGeo.setFromPoints([
-        new THREE.Vector3(hit.hitBall.x, lineY, hit.hitBall.z),
-        new THREE.Vector3(hit.hitBall.x + tux * previewLen, lineY, hit.hitBall.z + tuz * previewLen)
-      ]);
+      targetDirLineGeo.setFromPoints(
+        traceCushionPreviewPath(hit.hitBall.x, hit.hitBall.z, tux, tuz, previewLen, lineY, 1)
+      );
       targetDirLine.visible = true;
 
-      // 母球撞击后 90° 分离角（切线方向）预测线
+      // 母球撞击后 90° 分离角（切线方向）预测线（贴库时同样做吃库反弹预览）
       const dot = dx * tux + dz * tuz;
       let cx = dx - dot * tux;
       let cz = dz - dot * tuz;
       const cLen = Math.hypot(cx, cz);
       if (cLen > 0.04) {
         cx /= cLen; cz /= cLen;
-        cueDeflectLineGeo.setFromPoints([
-          new THREE.Vector3(hit.gx, lineY, hit.gz),
-          new THREE.Vector3(hit.gx + cx * 0.24, lineY, hit.gz + cz * 0.24)
-        ]);
+        cueDeflectLineGeo.setFromPoints(
+          traceCushionPreviewPath(hit.gx, hit.gz, cx, cz, 0.24, lineY, 1)
+        );
         cueDeflectLine.visible = true;
       } else {
         cueDeflectLine.visible = false;
