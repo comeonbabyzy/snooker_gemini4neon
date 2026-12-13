@@ -139,14 +139,20 @@
       <div class="spin-readout" id="spin-readout">中杆 · 无塞</div>
     </div>
 
-    <div class="power-card">
+    <div class="power-card" id="power-card">
       <div class="power-label">拉杆出杆</div>
       <div class="power-track" id="power-track" title="按住向下拉蓄力，松开即出杆；拉回顶部取消">
         <div class="power-fill" id="power-fill"></div>
+        <div class="power-preview-mark" id="power-preview-mark" title="当前走位预演参考力度"></div>
         <div class="power-coach-mark" id="power-coach-mark"></div>
         <div class="power-handle" id="power-handle"></div>
       </div>
       <div class="power-pct" id="power-pct">0%</div>
+      <div class="preview-power-row" title="调整走位预演参考力度（W/S、↑/↓ 或滚轮）；蓄力时自动切换为实时力度">
+        <button class="mini-step-btn" id="btn-preview-minus" type="button">−</button>
+        <span class="preview-power-val" id="preview-power-val">预演45%</span>
+        <button class="mini-step-btn" id="btn-preview-plus" type="button">+</button>
+      </div>
       <div class="power-hint">下拉松手击球<br/>或按住 空格键</div>
     </div>
   </div>
@@ -197,7 +203,7 @@
 
       <span class="dock-divider"></span>
 
-      <button class="btn toggle-on" id="btn-aimline" title="开关球宽箭头瞄准辅助线与目标球走位预测">✨ 瞄准线</button>
+      <button class="btn toggle-on" id="btn-aimline" title="开关球宽箭头走位线、击球点动态轨迹与母球停止区">✨ 瞄准线</button>
       <button class="btn" id="btn-coach" title="开关 AI 智能选球与走位指导 (快捷键 G)">🧠 AI指导 <kbd>G</kbd></button>
       <button class="btn" id="btn-dimensions" title="显示/隐藏 3D 真实毫米尺寸标注">📏 尺寸 <kbd>M</kbd></button>
       <button class="btn" id="btn-gauge" title="在袋口放置52.5mm参考球检验袋口间隙">🟡 检球</button>
@@ -205,7 +211,7 @@
       <button class="btn" id="btn-hide-ui" title="隐藏界面纯享观赏">👁 <kbd>H</kbd></button>
     </div>
     <div class="hint-line">
-      瞄准视角(1)：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰）· Alt+↑↓←→调击球点 · 空格/拉杆出杆
+      瞄准视角(1)：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰）· Alt+方向键调击球点 · W/S或↑/↓调预演力度 · 空格/拉杆出杆
     </div>
   </div>
 
@@ -225,11 +231,11 @@
         </div>
       </div>
       <div class="start-section">
-        <div class="start-label">难度与走位提示线长度</div>
+        <div class="start-label">难度、走位提示线与母球停止区大小</div>
         <div class="start-options" id="start-diff-opts">
-          <button class="start-opt" data-start-diff="amateur"><strong>业余</strong><small>长箭头提示线 · 温和 AI</small></button>
-          <button class="start-opt active" data-start-diff="pro"><strong>职业</strong><small>中箭头提示线 · 竞技 AI</small></button>
-          <button class="start-opt" data-start-diff="master"><strong>大师</strong><small>短箭头提示线 · 顶尖 AI</small></button>
+          <button class="start-opt" data-start-diff="amateur"><strong>业余</strong><small>长箭头线 · 紧凑停止区 · 温和 AI</small></button>
+          <button class="start-opt active" data-start-diff="pro"><strong>职业</strong><small>中箭头线 · 适中停止区 · 竞技 AI</small></button>
+          <button class="start-opt" data-start-diff="master"><strong>大师</strong><small>短箭头线 · 宽范围停止区 · 顶尖 AI</small></button>
         </div>
       </div>
       <button class="btn active start-go-btn" id="btn-start-play">开始比赛</button>
@@ -274,10 +280,10 @@
           <strong>1. 自由视角与精准瞄准：</strong>在默认的 <b>瞄准视角 (1)</b> 下，鼠标 <b>左键拖动</b> 绕母球 360° 旋转即同步瞄准（按住 <b>Shift + 左键拖动</b> 灵敏度降为 1/10），<b>单击任意球</b> 可直接将其设为目标球并平滑转换视角；也可用 <b>A / D</b> 或 <b>← / →</b> 旋转球杆，按住 <b>Shift</b> 轻点可做 <b>0.01°</b> 超精细微调，<b>Shift + ↑ / ↓</b> 可抬高或压低瞄准视角。击球瞬间自动切至 <b>转播视角 (3)</b>，球停稳后自动切回瞄准视角。数字键 <b>1~6</b> 对应 瞄准/全景/转播/俯视/底袋/中袋。
         </div>
         <div class="help-item">
-          <strong>2. 出杆蓄力与球宽走位箭头：</strong>用鼠标按住右侧 <b>拉杆蓄力槽</b> 向下拉并松开即可出杆（拉回顶部取消）；或按住 <b>Space 空格键</b> 蓄力（蓄力到底时会短暂停顿再向回摆动，按 <b>Esc</b> 取消）。目标球与母球走位提示线为 <b>与球等宽的箭头指示</b>，碰库边和其他球时自动转折，可在左上角切换 <b>难度（业余/职业/大师）</b> 调节提示线长短与 AI 强度。
+          <strong>2. 动态球宽走位箭头与母球停止区：</strong>调整击球点（高低杆/左右塞）或力度（<b>W / S</b>、<b>↑ / ↓</b>、右侧预演调节或实时蓄力拉杆）时，<b>52.5 mm 球宽走位箭头</b> 会按 240Hz 真实刚体物理实时计算高杆跟进、低杆缩杆曲线与加塞吃库反弹，并在台面标出 <b>母球停止区域</b>（预计摔袋自动亮红预警）。左上角切换 <b>难度（业余/职业/大师）</b> 可同步调节箭头线长短、停止区大小与 AI 强度。
         </div>
         <div class="help-item">
-          <strong>3. 高杆 / 低杆缩杆 / 左右加塞：</strong>点击、拖动右侧 <b>母球击球点罗盘</b>，或按 <b>Alt + ↑/↓/←/→</b> 即可调节击打点（中杆具备真实滑动→自然滚动过渡，顶部高杆跟进、底部低杆缩杆、左右加塞）。每次击球完毕后击球点自动复位至中点。
+          <strong>3. 出杆蓄力与杆法调节：</strong>用鼠标按住右侧 <b>拉杆蓄力槽</b> 向下拉并松开，或按住 <b>Space 空格键</b> 蓄力（到底时停顿 0.4s 再回摆，按 <b>Esc</b> 取消）；点击拖动 <b>击球点罗盘</b> 或按 <b>Alt + ↑/↓/←/→</b> 调节击球点（击球完毕后自动归中）。台泥采用实测赛级纯滚动减速度（<code>0.13 m/s²</code>）。
         </div>
         <div class="help-item">
           <strong>4. 正宗 WPBSA 斯诺克规则：</strong>红球 (1分) 与指定彩球 (黄2 绿3 棕4 蓝5 粉6 黑7) 交替击打；有红球时打进彩球自动重新置点；清红后按 <b>黄→绿→棕→蓝→粉→黑</b> 顺序清台。支持 <b>贴球提示、对手犯规后选择让杆 / 自由球 / Miss 复位重打、最后一颗黑球犯规即分胜负、平分抛硬币争黑球</b> 以及单人模式 <b>撤销重打</b>！

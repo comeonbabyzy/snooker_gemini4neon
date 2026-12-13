@@ -440,6 +440,61 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
   const cueDeflectArrowMesh = new THREE.Mesh(cueDeflectArrowGeo, cueDeflectArrowMat);
   cueDeflectArrowMesh.frustumCulled = false;
   aimAssistGroup.add(cueDeflectArrowMesh);
+
+  // 母球停止区域 3D 指示组（贴合台面且自动沿库边内径裁剪，绝不穿模实木库边）
+  const STOP_ZONE_SEGS = 48;
+  const cueStopZoneGroup = new THREE.Group();
+  cueStopZoneGroup.visible = false;
+  aimAssistGroup.add(cueStopZoneGroup);
+
+  const stopFillPositions = new Float32Array(STOP_ZONE_SEGS * 3 * 3);
+  const cueStopFillGeo = new THREE.BufferGeometry();
+  cueStopFillGeo.setAttribute('position', new THREE.BufferAttribute(stopFillPositions, 3));
+  const cueStopFillMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.18,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  const cueStopFill = new THREE.Mesh(cueStopFillGeo, cueStopFillMat);
+  cueStopFill.frustumCulled = false;
+  cueStopZoneGroup.add(cueStopFill);
+
+  const stopRingPositions = new Float32Array(STOP_ZONE_SEGS * 3);
+  const cueStopRingGeo = new THREE.BufferGeometry();
+  cueStopRingGeo.setAttribute('position', new THREE.BufferAttribute(stopRingPositions, 3));
+  const cueStopRingMat = new THREE.LineBasicMaterial({
+    color: 0x7dd3fc,
+    transparent: true,
+    opacity: 0.82,
+    depthWrite: false
+  });
+  const cueStopRing = new THREE.LineLoop(cueStopRingGeo, cueStopRingMat);
+  cueStopRing.frustumCulled = false;
+  cueStopZoneGroup.add(cueStopRing);
+
+  const cueStopInnerDotMat = new THREE.MeshBasicMaterial({
+    color: 0xe0f2fe,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  const cueStopInnerDot = new THREE.Mesh(new THREE.CircleGeometry(0.011, 20), cueStopInnerDotMat);
+  cueStopInnerDot.rotation.x = -Math.PI / 2;
+  cueStopZoneGroup.add(cueStopInnerDot);
+
+  const cueStopZone = {
+    group: cueStopZoneGroup,
+    segs: STOP_ZONE_SEGS,
+    fillGeo: cueStopFillGeo,
+    fillMat: cueStopFillMat,
+    ringGeo: cueStopRingGeo,
+    ringMat: cueStopRingMat,
+    innerDot: cueStopInnerDot,
+    innerDotMat: cueStopInnerDotMat
+  };
   
   // D 区摆球高亮半圆指示贴片
   const dZoneHighlight = new THREE.Mesh(
@@ -546,6 +601,7 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     cueDeflectLineGeo,
     cueDeflectArrowMesh,
     cueDeflectArrowGeo,
+    cueStopZone,
     dZoneHighlight,
     selectedTargetRing,
     coachGroup,
@@ -918,4 +974,108 @@ export function tracePreviewPath(
 
 export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, lineY, maxBounces = 1) {
   return tracePreviewPath(null, null, startX, startZ, dirX, dirZ, maxLen, lineY, maxBounces, false);
+}
+
+/**
+ * 将物理预演得到的 2D 折线按最大显示长度截断，转为 3D Vector3 数组
+ */
+export function truncatePreviewPath(pts2d, maxLen, lineY) {
+  if (!pts2d || pts2d.length < 2) return [];
+  const out = [new THREE.Vector3(pts2d[0][0], lineY, pts2d[0][1])];
+  let acc = 0;
+  for (let i = 1; i < pts2d.length; i++) {
+    const x0 = pts2d[i - 1][0];
+    const z0 = pts2d[i - 1][1];
+    const x1 = pts2d[i][0];
+    const z1 = pts2d[i][1];
+    const segLen = Math.hypot(x1 - x0, z1 - z0);
+    if (segLen < 1e-5) continue;
+    if (acc + segLen >= maxLen) {
+      const t = (maxLen - acc) / segLen;
+      out.push(new THREE.Vector3(x0 + (x1 - x0) * t, lineY, z0 + (z1 - z0) * t));
+      break;
+    }
+    out.push(new THREE.Vector3(x1, lineY, z1));
+    acc += segLen;
+  }
+  return out;
+}
+
+/**
+ * 更新母球停止区域贴片（射线-矩形精确裁剪到库边内侧，绝不穿透实木库边）
+ */
+export function updateClippedStopZone(cueStopZone, cx, cz, radius, isScratch, diffPreset) {
+  if (!cueStopZone) return;
+  const margin = 0.005;
+  const minX = -SPEC.halfW + margin;
+  const maxX = SPEC.halfW - margin;
+  const minZ = -SPEC.halfL + margin;
+  const maxZ = SPEC.halfL - margin;
+
+  const centerX = THREE.MathUtils.clamp(cx, minX, maxX);
+  const centerZ = THREE.MathUtils.clamp(cz, minZ, maxZ);
+  const effRadius = isScratch ? Math.min(radius, 0.072) : radius;
+
+  const yFill = 0.0020;
+  const yRing = 0.0024;
+  const segs = cueStopZone.segs;
+  const fillArr = cueStopZone.fillGeo.attributes.position.array;
+  const ringArr = cueStopZone.ringGeo.attributes.position.array;
+
+  const px = new Float32Array(segs);
+  const pz = new Float32Array(segs);
+
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const dx = Math.cos(a);
+    const dz = Math.sin(a);
+    let maxT = effRadius;
+    if (!isScratch) {
+      if (dx > 1e-6) maxT = Math.min(maxT, (maxX - centerX) / dx);
+      else if (dx < -1e-6) maxT = Math.min(maxT, (minX - centerX) / dx);
+      if (dz > 1e-6) maxT = Math.min(maxT, (maxZ - centerZ) / dz);
+      else if (dz < -1e-6) maxT = Math.min(maxT, (minZ - centerZ) / dz);
+      if (maxT < 0) maxT = 0;
+    }
+    const vx = centerX + dx * maxT;
+    const vz = centerZ + dz * maxT;
+    px[i] = vx;
+    pz[i] = vz;
+    ringArr[i * 3] = vx;
+    ringArr[i * 3 + 1] = yRing;
+    ringArr[i * 3 + 2] = vz;
+  }
+
+  for (let i = 0; i < segs; i++) {
+    const next = (i + 1) % segs;
+    const base = i * 9;
+    fillArr[base] = centerX;
+    fillArr[base + 1] = yFill;
+    fillArr[base + 2] = centerZ;
+    fillArr[base + 3] = px[i];
+    fillArr[base + 4] = yFill;
+    fillArr[base + 5] = pz[i];
+    fillArr[base + 6] = px[next];
+    fillArr[base + 7] = yFill;
+    fillArr[base + 8] = pz[next];
+  }
+
+  cueStopZone.fillGeo.attributes.position.needsUpdate = true;
+  cueStopZone.ringGeo.attributes.position.needsUpdate = true;
+
+  const fillColor = isScratch ? 0xef4444 : 0x38bdf8;
+  const ringColor = isScratch ? 0xfca5a5 : 0x7dd3fc;
+  cueStopZone.fillMat.color.setHex(fillColor);
+  cueStopZone.fillMat.opacity = isScratch ? 0.28 : diffPreset.zoneFillOpacity;
+  cueStopZone.ringMat.color.setHex(ringColor);
+  cueStopZone.ringMat.opacity = isScratch ? 0.92 : diffPreset.zoneRingOpacity;
+
+  const showDot = isScratch || diffPreset.showStopCenterDot;
+  cueStopZone.innerDot.visible = showDot;
+  if (showDot) {
+    cueStopZone.innerDot.position.set(centerX, yRing + 0.0002, centerZ);
+    cueStopZone.innerDotMat.color.setHex(isScratch ? 0xfee2e2 : 0xe0f2fe);
+  }
+
+  cueStopZone.group.visible = true;
 }

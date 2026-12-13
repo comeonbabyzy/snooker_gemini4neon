@@ -9,7 +9,7 @@ import {
   PHYS_FIXED_DT
 } from './constants.js';
 import { SnookerAudio } from './audio.js';
-import { stepPhysicsSubstep, computeCueVelocity } from './physics-core.js';
+import { stepPhysicsSubstep, computeCueVelocity, simulateAimPreview } from './physics-core.js';
 import {
   CLOTH_PRESETS,
   createClothBedTexture,
@@ -20,7 +20,9 @@ import {
   createCueAndAssistVisuals,
   traceAimRay,
   tracePreviewPath,
-  updateArrowRibbonGeometry
+  updateArrowRibbonGeometry,
+  truncatePreviewPath,
+  updateClippedStopZone
 } from './scene/cue-visuals.js';
 import { isPathClear } from './ai/coach-planner.js';
 import { createCoachController } from './ai/coach-ui.js';
@@ -121,6 +123,7 @@ const {
   cueDeflectLineGeo,
   cueDeflectArrowMesh,
   cueDeflectArrowGeo,
+  cueStopZone,
   dZoneHighlight,
   selectedTargetRing,
   coachGroup,
@@ -378,9 +381,51 @@ function stepPhysics(realDt) {
 // =========================================================================
 const DIFFICULTY_ORDER = ['amateur', 'pro', 'master'];
 const DIFFICULTY_PRESETS = {
-  amateur: { label: '业余', targetLen: 1.45, cueLen: 0.85, maxBounces: 2 },
-  pro:     { label: '职业', targetLen: 0.65, cueLen: 0.38, maxBounces: 1 },
-  master:  { label: '大师', targetLen: 0.22, cueLen: 0.14, maxBounces: 1 }
+  amateur: {
+    label: '业余',
+    targetLen: 1.55,
+    cueLen: 2.60,
+    maxBounces: 2,
+    stopBaseRadius: 0.036,
+    stopDistScale: 0.010,
+    stopBounceScale: 0.008,
+    stopMinRadius: 0.036,
+    stopMaxRadius: 0.072,
+    showStopCenterDot: true,
+    zoneFillOpacity: 0.24,
+    zoneRingOpacity: 0.88,
+    stopDesc: '紧凑停止区'
+  },
+  pro: {
+    label: '职业',
+    targetLen: 0.75,
+    cueLen: 1.25,
+    maxBounces: 1,
+    stopBaseRadius: 0.082,
+    stopDistScale: 0.026,
+    stopBounceScale: 0.020,
+    stopMinRadius: 0.082,
+    stopMaxRadius: 0.175,
+    showStopCenterDot: false,
+    zoneFillOpacity: 0.18,
+    zoneRingOpacity: 0.76,
+    stopDesc: '适中停止区'
+  },
+  master: {
+    label: '大师',
+    targetLen: 0.30,
+    cueLen: 0.55,
+    maxBounces: 1,
+    stopBaseRadius: 0.165,
+    stopDistScale: 0.048,
+    stopBounceScale: 0.036,
+    stopMinRadius: 0.165,
+    stopMaxRadius: 0.30,
+    showStopCenterDot: false,
+    zoneFillOpacity: 0.13,
+    zoneRingOpacity: 0.62,
+    stopDesc: '宽范围停止区'
+  }
 };
 
 function loadHighBreak(mode) {
@@ -420,7 +465,8 @@ const game = {
 
   // 瞄准与出杆控制参数
   aimAngle: -Math.PI * 0.5, // -PI/2 表示从开球端直指顶库 (-Z)
-  power: 0,                 // 0..1
+  power: 0,                 // 0..1 实时蓄力力度
+  previewPower: 0.45,       // 0.1..1 走位预演参考力度（未蓄力时使用）
   spinX: 0,                 // -1 (左塞) .. +1 (右塞)
   spinY: 0,                 // -1 (低杆缩杆) .. +1 (高杆跟进)
   showAimLine: true,
@@ -1176,8 +1222,8 @@ function updateCamModeUI() {
   const hintEl = document.querySelector('.hint-line');
   if (hintEl) {
     hintEl.textContent = activeCamMode === 'aim'
-      ? '瞄准视角：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰高低）· Alt+↑↓←→调击球点 · 空格/拉杆出杆'
-      : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面或球快速瞄准 · 按 0 返回瞄准视角';
+      ? '瞄准视角(1)：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰）· Alt+方向键调击球点 · W/S或↑/↓调预演力度 · 空格/拉杆出杆'
+      : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面或球快速瞄准 · 按 1 或 R 返回瞄准视角';
   }
 }
 
@@ -1514,19 +1560,58 @@ spinPad.addEventListener('pointerup', () => { draggingSpin = false; });
 document.getElementById('spin-reset').addEventListener('click', resetSpin);
 
 // 右侧立式拉杆蓄力槽交互（鼠标按住向下拉蓄力，松手瞬间出杆！）
+const powerCard = document.getElementById('power-card');
 const powerTrack = document.getElementById('power-track');
 const powerFill = document.getElementById('power-fill');
 const powerHandle = document.getElementById('power-handle');
 const powerPct = document.getElementById('power-pct');
+const powerPreviewMark = document.getElementById('power-preview-mark');
+const previewPowerVal = document.getElementById('preview-power-val');
 let draggingPower = false;
 let powerStartY = 0;
+
+function updatePreviewPowerUI() {
+  const pct = Math.round(game.previewPower * 100);
+  if (powerPreviewMark) {
+    powerPreviewMark.style.top = `${4 + game.previewPower * (168 - 30) + 11}px`;
+  }
+  if (previewPowerVal) {
+    previewPowerVal.textContent = game.power >= 0.04
+      ? `实时${Math.round(game.power * 100)}%`
+      : `预演${pct}%`;
+  }
+}
+
+function adjustPreviewPower(delta) {
+  game.previewPower = THREE.MathUtils.clamp(Math.round((game.previewPower + delta) * 100) / 100, 0.1, 1.0);
+  updatePreviewPowerUI();
+}
 
 function updatePowerUI(p) {
   const pct = Math.round(p * 100);
   powerFill.style.height = `${pct}%`;
   powerHandle.style.top = `${4 + p * (168 - 30)}px`;
   powerPct.textContent = `${pct}%`;
+  updatePreviewPowerUI();
 }
+
+document.getElementById('btn-preview-minus').addEventListener('click', (e) => {
+  e.stopPropagation();
+  adjustPreviewPower(-0.05);
+});
+document.getElementById('btn-preview-plus').addEventListener('click', (e) => {
+  e.stopPropagation();
+  adjustPreviewPower(0.05);
+});
+if (powerCard) {
+  powerCard.addEventListener('wheel', (e) => {
+    if (game.phase !== 'AIMING') return;
+    e.preventDefault();
+    e.stopPropagation();
+    adjustPreviewPower(e.deltaY < 0 ? 0.05 : -0.05);
+  }, { passive: false });
+}
+updatePreviewPowerUI();
 
 powerTrack.addEventListener('pointerdown', (e) => {
   if (game.phase !== 'AIMING') return;
@@ -1656,6 +1741,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // W/S 或未按 Shift/Alt 时的 ↑/↓：调整走位预演参考力度（±5%）
+  if (isAimTurn && !isShift && !isAlt && (e.code === 'KeyW' || e.code === 'KeyS' || e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+    e.preventDefault();
+    const step = (e.code === 'KeyW' || e.code === 'ArrowUp') ? 0.05 : -0.05;
+    adjustPreviewPower(step);
+    return;
+  }
+
   const isLeftKey = e.code === 'KeyA' || (!isAlt && e.code === 'ArrowLeft');
   const isRightKey = e.code === 'KeyD' || (!isAlt && e.code === 'ArrowRight');
 
@@ -1734,7 +1827,7 @@ document.getElementById('btn-difficulty').addEventListener('click', () => {
   game.difficulty = DIFFICULTY_ORDER[(idx + 1) % DIFFICULTY_ORDER.length];
   applyDifficultyUI();
   const preset = DIFFICULTY_PRESETS[game.difficulty];
-  showToast(`已切换难度：${preset.label}（走位提示线：${Math.round(preset.targetLen * 100)}cm）`, 'info', 2200);
+  showToast(`已切换难度：${preset.label}（${preset.stopDesc} · 箭头线 ${Math.round(preset.targetLen * 100)}cm）`, 'info', 2200);
 });
 
 let pendingModeSwitch = null;
@@ -1991,15 +2084,66 @@ const coach = createCoachController({
     game.aimAngle = plan.angle;
     game.spinX = plan.spinX;
     game.spinY = plan.spinY;
+    game.previewPower = THREE.MathUtils.clamp(Math.round(plan.power * 20) / 20, 0.1, 1.0);
     updateSpinUI();
+    updatePreviewPowerUI();
     syncAimCameraToAngle();
   },
   showToast
 });
 
 // =========================================================================
-// 13. 更新 3D 球杆与瞄准预测辅助线渲染
+// 13. 更新 3D 球杆与瞄准预测辅助线渲染（按击球点与力度实时 240Hz 物理推演）
 // =========================================================================
+const aimPreviewCache = {
+  key: '',
+  result: null,
+  lastComputeTime: 0
+};
+
+function computeBallsHash() {
+  let h = 0;
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i];
+    if (b.state !== 'ACTIVE') continue;
+    h = (h + Math.round(b.x * 1000) * 31 + Math.round(b.z * 1000) * 131 + i * 17) | 0;
+  }
+  return h;
+}
+
+function getCachedAimPreview(effPower) {
+  const key = [
+    Math.round(game.aimAngle * 5000),
+    Math.round(effPower * 200),
+    Math.round(game.spinX * 100),
+    Math.round(game.spinY * 100),
+    computeBallsHash()
+  ].join('|');
+
+  if (key === aimPreviewCache.key && aimPreviewCache.result) {
+    return aimPreviewCache.result;
+  }
+
+  const now = performance.now();
+  // 快速拖转或快速拉杆时节流至 ~40Hz，确保 60fps 流畅渲染
+  if (aimPreviewCache.result && now - aimPreviewCache.lastComputeTime < 24) {
+    return aimPreviewCache.result;
+  }
+
+  const snapshot = balls.map((b) => ({
+    id: b.id,
+    type: b.type,
+    value: b.value,
+    state: b.state,
+    x: b.x,
+    z: b.z
+  }));
+  aimPreviewCache.result = simulateAimPreview(snapshot, game.aimAngle, effPower, game.spinX, game.spinY);
+  aimPreviewCache.key = key;
+  aimPreviewCache.lastComputeTime = now;
+  return aimPreviewCache.result;
+}
+
 function updateCueAndAimVisuals(dt) {
   const showCue = (game.phase === 'AIMING' || game.phase === 'STRIKING' || game.phase === 'AI_THINKING')
     && cueBall && cueBall.state === 'ACTIVE';
@@ -2009,6 +2153,7 @@ function updateCueAndAimVisuals(dt) {
 
   if (!showCue) {
     selectedTargetRing.visible = false;
+    cueStopZone.group.visible = false;
     return;
   }
 
@@ -2089,9 +2234,17 @@ function updateCueAndAimVisuals(dt) {
   }
   selectedTargetRing.visible = showSelectedRing;
 
-  // 更新瞄准预测线与幽灵球
+  // 更新瞄准预测线、与球等宽动态走位箭头带与随难度缩放的母球停止区域
   if (aimAssistGroup.visible) {
-    const hit = traceAimRay(balls, cueBall, cueBall.x, cueBall.z, dx, dz);
+    const diffPreset = DIFFICULTY_PRESETS[game.difficulty] || DIFFICULTY_PRESETS.pro;
+    const effPower = game.power >= 0.04 ? game.power : game.previewPower;
+    const preview = getCachedAimPreview(effPower);
+
+    // 考虑加塞偏杆 (squirt) 后的实际出杆方向，确保主瞄准线与 240Hz 物理推演一致
+    const squirt = -game.spinX * 0.0045 * Math.min(1, effPower + 0.25);
+    const effDx = Math.cos(game.aimAngle + squirt);
+    const effDz = Math.sin(game.aimAngle + squirt);
+    const hit = traceAimRay(balls, cueBall, cueBall.x, cueBall.z, effDx, effDz);
     const lineY = SPEC.ballRadius;
 
     aimMainLineGeo.setFromPoints([
@@ -2108,26 +2261,31 @@ function updateCueAndAimVisuals(dt) {
       const targetColor = legal ? 0x4ade80 : 0xf87171;
       ghostRing.material.color.setHex(targetColor);
 
-      const diffPreset = DIFFICULTY_PRESETS[game.difficulty] || DIFFICULTY_PRESETS.pro;
+      // 目标球走位预测：优先使用 240Hz 物理推演路径驱动球宽 (52.5mm) 箭头带 + 中心线；力度不足未碰球时退回几何切线
+      let targetPts = null;
+      if (preview && preview.firstHitId === hit.hitBall.id && preview.targetPath.length >= 2) {
+        targetPts = truncatePreviewPath(preview.targetPath, diffPreset.targetLen, 0.0034);
+      }
+      if (!targetPts || targetPts.length < 2) {
+        const nx = hit.hitBall.x - hit.gx;
+        const nz = hit.hitBall.z - hit.gz;
+        const nLen = Math.hypot(nx, nz) || 1;
+        const tux = nx / nLen;
+        const tuz = nz / nLen;
+        targetPts = tracePreviewPath(
+          balls,
+          [cueBall.id, hit.hitBall.id],
+          hit.hitBall.x,
+          hit.hitBall.z,
+          tux,
+          tuz,
+          diffPreset.targetLen,
+          0.0034,
+          diffPreset.maxBounces,
+          false
+        );
+      }
 
-      // 目标球前进方向预测：与球等宽 (52.5mm) 箭头带 + 中心参考线，碰库边和其他球均自动转折
-      const nx = hit.hitBall.x - hit.gx;
-      const nz = hit.hitBall.z - hit.gz;
-      const nLen = Math.hypot(nx, nz) || 1;
-      const tux = nx / nLen, tuz = nz / nLen;
-
-      const targetPts = tracePreviewPath(
-        balls,
-        [cueBall.id, hit.hitBall.id],
-        hit.hitBall.x,
-        hit.hitBall.z,
-        tux,
-        tuz,
-        diffPreset.targetLen,
-        0.0034,
-        diffPreset.maxBounces,
-        false
-      );
       targetDirLine.material.color.setHex(targetColor);
       targetDirLineGeo.setFromPoints(targetPts.map((p) => new THREE.Vector3(p.x, lineY, p.z)));
       targetDirLine.visible = true;
@@ -2136,40 +2294,87 @@ function updateCueAndAimVisuals(dt) {
       updateArrowRibbonGeometry(targetArrowGeo, targetPts, SPEC.ballDiameter);
       targetArrowMesh.visible = true;
 
-      // 母球撞击后 90° 分离角（切线方向）预测：与球等宽箭头带，碰库边和其他球同样自动转折
-      const dot = dx * tux + dz * tuz;
-      let cx = dx - dot * tux;
-      let cz = dz - dot * tuz;
-      const cLen = Math.hypot(cx, cz);
-      if (cLen > 0.04) {
-        cx /= cLen; cz /= cLen;
-        const cuePts = tracePreviewPath(
-          balls,
-          [cueBall.id, hit.hitBall.id],
-          hit.gx,
-          hit.gz,
-          cx,
-          cz,
-          diffPreset.cueLen,
-          0.0028,
-          diffPreset.maxBounces,
-          true
-        );
-        cueDeflectLineGeo.setFromPoints(cuePts.map((p) => new THREE.Vector3(p.x, lineY, p.z)));
-        cueDeflectLine.visible = true;
-        updateArrowRibbonGeometry(cueDeflectArrowGeo, cuePts, SPEC.ballDiameter);
-        cueDeflectArrowMesh.visible = true;
+      // 母球碰球后动态走位：依据高低杆、左右塞与当前力度实时计算弯曲走位线与 52.5mm 球宽箭头带
+      const cueColor = preview && preview.cuePocketed ? 0xf87171 : 0x60a5fa;
+      if (preview && preview.firstHitId === hit.hitBall.id && preview.cuePathAfter.length >= 2) {
+        const cuePts = truncatePreviewPath(preview.cuePathAfter, diffPreset.cueLen, 0.0028);
+        if (cuePts.length >= 2) {
+          cueDeflectLine.material.color.setHex(cueColor);
+          cueDeflectLineGeo.setFromPoints(cuePts.map((p) => new THREE.Vector3(p.x, lineY * 0.82, p.z)));
+          cueDeflectLine.visible = true;
+
+          cueDeflectArrowMesh.material.color.setHex(cueColor);
+          updateArrowRibbonGeometry(cueDeflectArrowGeo, cuePts, SPEC.ballDiameter);
+          cueDeflectArrowMesh.visible = true;
+        } else {
+          cueDeflectLine.visible = false;
+          cueDeflectArrowMesh.visible = false;
+        }
       } else {
         cueDeflectLine.visible = false;
         cueDeflectArrowMesh.visible = false;
       }
     } else {
+      // 未直接瞄准球（如吃库解球/空台走位）：显示含左右加塞吃库反弹的球宽母球走位箭头
       ghostRing.material.color.setHex(0xe2e8f0);
       targetDirLine.visible = false;
       targetArrowMesh.visible = false;
-      cueDeflectLine.visible = false;
-      cueDeflectArrowMesh.visible = false;
+
+      if (preview && preview.cuePathBefore.length >= 2) {
+        let startIdx = 0;
+        let minD = Infinity;
+        for (let i = 0; i < preview.cuePathBefore.length; i++) {
+          const d = Math.hypot(preview.cuePathBefore[i][0] - hit.gx, preview.cuePathBefore[i][1] - hit.gz);
+          if (d < minD) {
+            minD = d;
+            startIdx = i;
+          }
+        }
+        const postCushion = preview.cuePathBefore.slice(startIdx);
+        const cuePts = postCushion.length >= 2
+          ? truncatePreviewPath(postCushion, diffPreset.cueLen, 0.0028)
+          : [];
+        if (cuePts.length >= 2) {
+          const cueColor = preview.cuePocketed ? 0xf87171 : 0x60a5fa;
+          cueDeflectLine.material.color.setHex(cueColor);
+          cueDeflectLineGeo.setFromPoints(cuePts.map((p) => new THREE.Vector3(p.x, lineY * 0.82, p.z)));
+          cueDeflectLine.visible = true;
+
+          cueDeflectArrowMesh.material.color.setHex(cueColor);
+          updateArrowRibbonGeometry(cueDeflectArrowGeo, cuePts, SPEC.ballDiameter);
+          cueDeflectArrowMesh.visible = true;
+        } else {
+          cueDeflectLine.visible = false;
+          cueDeflectArrowMesh.visible = false;
+        }
+      } else {
+        cueDeflectLine.visible = false;
+        cueDeflectArrowMesh.visible = false;
+      }
     }
+
+    // 计算并绘制随难度缩放的母球停止区域（业余紧凑 / 职业适中 / 大师宽范围；预计母球摔袋亮红预警）
+    if (preview && preview.cueEnd) {
+      const stopRadius = THREE.MathUtils.clamp(
+        diffPreset.stopBaseRadius +
+          preview.cueTravelDist * diffPreset.stopDistScale +
+          preview.cueBounceCount * diffPreset.stopBounceScale,
+        diffPreset.stopMinRadius,
+        diffPreset.stopMaxRadius
+      );
+      updateClippedStopZone(
+        cueStopZone,
+        preview.cueEnd[0],
+        preview.cueEnd[1],
+        stopRadius,
+        preview.cuePocketed,
+        diffPreset
+      );
+    } else {
+      cueStopZone.group.visible = false;
+    }
+  } else {
+    cueStopZone.group.visible = false;
   }
 }
 

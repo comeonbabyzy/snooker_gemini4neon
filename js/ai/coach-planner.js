@@ -222,7 +222,7 @@ export function computeCoachPlan(payload) {
   );
 
   const topK = geoCands.slice(0, 5);
-  const coarsePowers = [0.24, 0.36, 0.48, 0.62, 0.76];
+  const coarsePowers = [0.18, 0.28, 0.40, 0.54, 0.70];
   const coarseSpinYs = [-0.75, -0.35, 0, 0.35, 0.75];
 
   let bestOverall = null;
@@ -230,7 +230,7 @@ export function computeCoachPlan(payload) {
 
   for (let ci = 0; ci < topK.length; ci++) {
     const cand = topK[ci];
-    const minPow = Math.max(0.2, Math.min(0.42, 0.18 + (cand.distCue + cand.distPkt) * 0.11));
+    const minPow = Math.max(0.14, Math.min(0.34, 0.12 + (cand.distCue + cand.distPkt) * 0.075));
 
     for (let pi = 0; pi < coarsePowers.length; pi++) {
       const power = Math.max(minPow, coarsePowers[pi]);

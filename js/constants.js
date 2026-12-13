@@ -91,10 +91,11 @@ export const POCKET_NAMES = {
 
 export const PHYS_SUBSTEPS = 12;
 export const PHYS_FIXED_DT = 1 / 240;    // 主循环与 AI 无头推演共用的统一固定物理步长
-export const ROLLING_DECEL = 0.34;       // 世锦赛快速羊毛台泥真实滚动阻力 (m/s^2)
-export const SLIDE_FRICTION_ACCEL = 1.75; // 台泥滑动摩擦加速度 (μ_slide * g)，驱动滑动→滚动与高低杆效果
-export const SLIDE_SPIN_ACCEL = 1.85;    // 兼容导出
-export const SIDE_SPIN_DECAY = 1.35;     // 侧旋衰减速率
+// 真实斯诺克赛级羊毛台泥物理参数（参考 Mathavan et al., American Journal of Physics 2009 实测 0.124~0.126 m/s^2 与 Strachan 6811/No.10）
+export const ROLLING_DECEL = 0.13;       // 真实赛级羊毛台泥纯滚动减速度 (m/s^2，μ_r ≈ 0.013)
+export const SLIDE_FRICTION_ACCEL = 1.75; // 台泥滑动摩擦加速度 (μ_slide * g，实测 1.75~2.40 m/s^2)，驱动滑动→滚动与高低杆效果
+export const SLIDE_SPIN_ACCEL = 1.75;    // 兼容导出
+export const SIDE_SPIN_DECAY = 0.75;     // 侧旋在快速羊毛台泥上的衰减速率 (1/s)
 export const BALL_RESTITUTION = 0.945;   // 酚醛树脂球高弹性系数
 export const CUSHION_RESTITUTION = 0.78; // L77 天然橡胶库边弹性系数
 export const CUSHION_TANGENT_FRICTION = 0.14; // 库边切向摩擦系数
