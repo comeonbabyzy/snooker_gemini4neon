@@ -918,7 +918,7 @@ body.ui-hidden .restore-ui-btn {
   position: fixed;
   left: 14px;
   bottom: 84px;
-  width: 274px;
+  width: 284px;
   background: rgba(11, 16, 22, 0.88);
   backdrop-filter: blur(12px);
   border: 1px solid rgba(34, 211, 238, 0.35);
@@ -934,6 +934,7 @@ body.ui-hidden .restore-ui-btn {
 
 .coach-panel.open { display: block; }
 body.ui-hidden .coach-panel { display: none !important; }
+body.coach-pick-mode #canvas-container canvas { cursor: crosshair !important; }
 
 .coach-header {
   display: flex;
@@ -966,6 +967,143 @@ body.ui-hidden .coach-panel { display: none !important; }
   background: rgba(250, 204, 21, 0.15);
   color: #fde047;
   border-color: rgba(250, 204, 21, 0.35);
+}
+
+.coach-badge.warn {
+  background: rgba(248, 113, 113, 0.18);
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.coach-target-bar {
+  margin-bottom: 7px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.coach-target-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
+.coach-mode-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #94a3b8;
+  text-align: right;
+}
+
+.coach-mode-tag.specified {
+  color: #67e8f9;
+}
+
+.coach-mode-tag.illegal {
+  color: #fbbf24;
+}
+
+.coach-target-controls {
+  display: flex;
+  gap: 5px;
+}
+
+.coach-chip {
+  appearance: none;
+  flex: 1;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 4px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.coach-chip:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.coach-chip.active {
+  background: rgba(34, 211, 238, 0.2);
+  border-color: rgba(34, 211, 238, 0.65);
+  color: #a5f3fc;
+}
+
+.coach-chip.picking {
+  background: rgba(74, 222, 128, 0.22);
+  border-color: rgba(74, 222, 128, 0.72);
+  color: #bbf7d0;
+  box-shadow: 0 0 10px rgba(74, 222, 128, 0.28);
+}
+
+.coach-ball-picks,
+.coach-pocket-picks {
+  display: none;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.coach-ball-picks.show,
+.coach-pocket-picks.show {
+  display: flex;
+}
+
+.coach-ball-btn,
+.coach-pocket-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  transition: all 0.15s ease;
+}
+
+.coach-ball-btn:hover,
+.coach-pocket-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.coach-ball-btn.active,
+.coach-pocket-btn.active {
+  background: rgba(34, 211, 238, 0.22);
+  border-color: rgba(34, 211, 238, 0.72);
+  color: #e0f2fe;
+}
+
+.coach-ball-btn .coach-dot {
+  width: 8px;
+  height: 8px;
+  margin-right: 0;
+}
+
+.coach-target-hint {
+  margin-top: 5px;
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.coach-target-hint.picking {
+  color: #86efac;
 }
 
 .coach-row {

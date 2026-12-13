@@ -481,7 +481,10 @@ const game = {
   // AI 智能指导状态
   showCoach: false,
   coachBusy: false,
-  coachPlan: null
+  coachPlan: null,
+  coachTargetBallId: null, // 用户指定的 AI 指导目标球 id（null 表示 AI 自动选球）
+  coachPocketId: null,     // 用户指定的袋口 id（null 表示 AI 自动选最佳袋口）
+  coachPickMode: false     // 是否处于点击台面球指定 AI 目标模式
 };
 
 function getRedsRemaining() {
@@ -1062,6 +1065,7 @@ function prepareNextTurn() {
 
   game.phase = 'AIMING';
   game.selectedTargetBallId = null;
+  coach.resetTarget();
   detectTouchingBall();
   // 智能把球杆默认朝向一颗较佳的合法目标球，减少玩家大幅转视角麻烦
   autoPointToBestTarget();
@@ -1097,6 +1101,7 @@ function executeStrike(power) {
   // 记录出杆前局面快照，用于单人撤销与比赛 Miss 复位
   game.prevShotSnapshot = captureTableSnapshot();
   coach.clearVisuals();
+  coach.resetTarget();
   game.selectedTargetBallId = null;
   if (activeCamMode === 'aim') {
     autoReturnToAim = true;
@@ -1446,8 +1451,26 @@ renderer.domElement.addEventListener('pointerup', (e) => {
     confirmDZonePlacement();
   } else if (game.phase === 'AIMING') {
     if (game.mode === 'ai' && game.currentPlayer === 1) return;
+
+    if (game.coachPickMode) {
+      const clickedBall = pickTargetBallAtPointer(e.clientX, e.clientY);
+      if (clickedBall && cueBall && cueBall.state === 'ACTIVE') {
+        const dx = clickedBall.x - cueBall.x;
+        const dz = clickedBall.z - cueBall.z;
+        if (Math.hypot(dx, dz) > 0.01) {
+          game.aimAngle = Math.atan2(dz, dx);
+          game.selectedTargetBallId = clickedBall.id;
+          if (activeCamMode === 'aim') snapCameraBehindCue(true, true);
+        }
+        coach.setTargetBall(clickedBall.id);
+      } else {
+        showToast('未点中球体，请直接点击台面上的目标球（按 Esc 取消）', 'info', 1800);
+      }
+      return;
+    }
+
     if (activeCamMode === 'aim') {
-      // 瞄准视角下单击任意球：将该球设为目标球并绕母球平滑转换视角
+      // 瞄准视角下单击任意球：将该球设为目标球并绕母球平滑转换视角；若已开启 AI 指导，则立即为该球计算方案
       const clickedBall = pickTargetBallAtPointer(e.clientX, e.clientY);
       if (clickedBall && cueBall && cueBall.state === 'ACTIVE') {
         const dx = clickedBall.x - cueBall.x;
@@ -1456,15 +1479,19 @@ renderer.domElement.addEventListener('pointerup', (e) => {
           game.aimAngle = Math.atan2(dz, dx);
           game.selectedTargetBallId = clickedBall.id;
           snapCameraBehindCue(true, true);
-          const bName = BALL_INFO[clickedBall.type].name;
-          const warn = isLegalTargetBall(clickedBall)
-            ? ''
-            : `（当前应打${getTargetMeta().text.replace('目标：', '')}）`;
-          showToast(`已切换目标球：${bName}${warn}`, isLegalTargetBall(clickedBall) ? 'info' : 'foul', 1800);
+          if (game.showCoach) {
+            coach.setTargetBall(clickedBall.id);
+          } else {
+            const bName = BALL_INFO[clickedBall.type].name;
+            const warn = isLegalTargetBall(clickedBall)
+              ? ''
+              : `（当前应打${getTargetMeta().text.replace('目标：', '')}）`;
+            showToast(`已切换目标球：${bName}${warn}`, isLegalTargetBall(clickedBall) ? 'info' : 'foul', 1800);
+          }
         }
       }
     } else {
-      // 在宏观/俯视视角下，直接点击球或台面方向即可快速朝该方向瞄准！
+      // 在宏观/俯视视角下，直接点击球或台面方向即可快速朝该方向瞄准；若已开启 AI 指导，点击球即指定 AI 目标球
       const clickedBall = pickTargetBallAtPointer(e.clientX, e.clientY);
       if (clickedBall && cueBall && cueBall.state === 'ACTIVE') {
         const dx = clickedBall.x - cueBall.x;
@@ -1472,6 +1499,9 @@ renderer.domElement.addEventListener('pointerup', (e) => {
         if (Math.hypot(dx, dz) > 0.01) {
           game.aimAngle = Math.atan2(dz, dx);
           game.selectedTargetBallId = clickedBall.id;
+          if (game.showCoach) {
+            coach.setTargetBall(clickedBall.id);
+          }
         }
       } else if (projectPointerToTable(e.clientX, e.clientY)) {
         const dx = hitPoint.x - cueBall.x;
@@ -1490,6 +1520,7 @@ function confirmDZonePlacement() {
   activeCamMode = 'aim';
   autoReturnToAim = false;
   game.selectedTargetBallId = null;
+  coach.resetTarget();
   autoPointToBestTarget();
   snapCameraBehindCue(true);
   updateCamModeUI();
@@ -1701,6 +1732,10 @@ window.addEventListener('keydown', (e) => {
       spacePauseTimer = 0;
       game.power = 0;
       updatePowerUI(0);
+    }
+    if (game.coachPickMode) {
+      coach.setPickMode(false, true);
+      showToast('已取消点选目标球', 'info', 1400);
     }
     document.getElementById('help-modal').classList.remove('open');
     document.getElementById('confirm-modal').classList.remove('open');
@@ -1960,6 +1995,7 @@ function startNewFrame() {
   game.aiRequestInFlight = false;
   game.power = 0;
   game.selectedTargetBallId = null;
+  coach.resetTarget();
   game.strikeAnim.active = false;
   game.strikeAnim.waitForCam = false;
   physicsAccum = 0;
@@ -1995,6 +2031,8 @@ document.getElementById('btn-undo').addEventListener('click', () => {
   game.phase = 'AIMING';
   activeCamMode = 'aim';
   autoReturnToAim = false;
+  game.selectedTargetBallId = null;
+  coach.resetTarget();
   snapCameraBehindCue(true);
   updateCamModeUI();
   updateScoreboardUI();
@@ -2078,13 +2116,16 @@ const coach = createCoachController({
   game,
   getBalls: () => balls,
   getCueBall: () => cueBall,
+  isLegalTargetBall,
   coachGroup,
   coachElements,
   onApplyRecommendation(plan) {
+    camAnim = null;
     game.aimAngle = plan.angle;
     game.spinX = plan.spinX;
     game.spinY = plan.spinY;
-    game.previewPower = THREE.MathUtils.clamp(Math.round(plan.power * 20) / 20, 0.1, 1.0);
+    game.previewPower = THREE.MathUtils.clamp(plan.power, 0.1, 1.0);
+    game.selectedTargetBallId = plan.targetId || null;
     updateSpinUI();
     updatePreviewPowerUI();
     syncAimCameraToAngle();
