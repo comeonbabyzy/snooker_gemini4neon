@@ -163,6 +163,19 @@
       <span class="coach-title">🧠 AI 智能指导</span>
       <span class="coach-badge" id="coach-badge">就绪</span>
     </div>
+    <div class="coach-target-bar">
+      <div class="coach-target-head">
+        <span class="coach-label">计算目标</span>
+        <span class="coach-mode-tag" id="coach-mode-tag">AI 自动选球</span>
+      </div>
+      <div class="coach-target-controls">
+        <button class="coach-chip active" id="btn-coach-auto" type="button" title="由 AI 自动选择当前台面最优目标球">🤖 AI自动</button>
+        <button class="coach-chip" id="btn-coach-pick" type="button" title="点击台面任意球，让 AI 为该球计算方案">🎯 点选台面球</button>
+      </div>
+      <div class="coach-ball-picks" id="coach-ball-picks"></div>
+      <div class="coach-pocket-picks" id="coach-pocket-picks"></div>
+      <div class="coach-target-hint" id="coach-target-hint">单击台面任意球即可指定计算目标</div>
+    </div>
     <div id="coach-body">
       <div class="coach-row">
         <span class="coach-label">目标球与袋口</span>
@@ -186,8 +199,8 @@
       </div>
     </div>
     <div class="coach-actions">
-      <button class="mini-btn active" id="btn-coach-apply" title="自动对齐推荐角度与击打点">✨ 一键套用</button>
-      <button class="mini-btn" id="btn-coach-recalc" title="重新计算当前台面最佳走位">🔄 重算</button>
+      <button class="mini-btn active" id="btn-coach-apply" title="自动对齐计算出的推荐角度与击打点">✨ 一键套用</button>
+      <button class="mini-btn" id="btn-coach-recalc" title="按当前目标重新计算最佳走位">🔄 重算</button>
     </div>
   </div>
 

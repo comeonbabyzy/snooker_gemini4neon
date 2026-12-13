@@ -1,6 +1,15 @@
 import * as THREE from 'three';
-import { SPEC, POCKETS, POCKET_NAMES, BALL_INFO } from '../constants.js';
+import { SPEC, POCKETS, POCKET_NAMES, BALL_INFO, COLOR_ORDER } from '../constants.js';
 import { computeCoachPlan, computeOpponentAIShot } from './coach-planner.js';
+
+const POCKET_SHORT_NAMES = {
+  TL: '左上底',
+  TR: '右上底',
+  BL: '左下底',
+  BR: '右下底',
+  ML: '左中袋',
+  MR: '右中袋'
+};
 
 function formatSpinAdvice(sx, sy) {
   const vPct = Math.round(Math.abs(sy) * 100);
@@ -14,6 +23,7 @@ export function createCoachController({
   game,
   getBalls,
   getCueBall,
+  isLegalTargetBall,
   coachGroup,
   coachElements,
   onApplyRecommendation,
@@ -31,6 +41,12 @@ export function createCoachController({
 
   const panel = document.getElementById('coach-panel');
   const badge = document.getElementById('coach-badge');
+  const modeTagEl = document.getElementById('coach-mode-tag');
+  const btnAuto = document.getElementById('btn-coach-auto');
+  const btnPick = document.getElementById('btn-coach-pick');
+  const ballPicksEl = document.getElementById('coach-ball-picks');
+  const pocketPicksEl = document.getElementById('coach-pocket-picks');
+  const targetHintEl = document.getElementById('coach-target-hint');
   const targetEl = document.getElementById('coach-target');
   const nextEl = document.getElementById('coach-next');
   const angleDeltaEl = document.getElementById('coach-angle-delta');
@@ -39,6 +55,126 @@ export function createCoachController({
   const spinRing = document.getElementById('spin-coach-ring');
   const powerMark = document.getElementById('power-coach-mark');
   const btnCoach = document.getElementById('btn-coach');
+  const btnApply = document.getElementById('btn-coach-apply');
+
+  function updateApplyButtonState() {
+    if (!btnApply) return;
+    const isHumanAiming = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
+    const canApply = !game.coachBusy && !!game.coachPlan && isHumanAiming;
+    btnApply.disabled = !canApply;
+    btnApply.classList.toggle('disabled', !canApply);
+  }
+
+  function renderTargetSelector() {
+    if (!modeTagEl) return;
+    const balls = getBalls();
+    let specifiedBall = game.coachTargetBallId
+      ? balls.find((b) => b.id === game.coachTargetBallId && b.state === 'ACTIVE' && b.type !== 'cue')
+      : null;
+
+    if (game.coachTargetBallId && !specifiedBall) {
+      game.coachTargetBallId = null;
+      game.coachPocketId = null;
+    }
+
+    if (specifiedBall) {
+      const info = BALL_INFO[specifiedBall.type] || BALL_INFO.red;
+      const legal = isLegalTargetBall ? isLegalTargetBall(specifiedBall) : true;
+      modeTagEl.className = `coach-mode-tag ${legal ? 'specified' : 'illegal'}`;
+      modeTagEl.innerHTML = `<span class="coach-dot" style="background:${info.css}"></span>已指定：${info.name}${legal ? '' : ' (非合法)'}`;
+    } else {
+      modeTagEl.className = 'coach-mode-tag';
+      modeTagEl.textContent = 'AI 自动选球';
+    }
+
+    if (btnAuto) {
+      btnAuto.classList.toggle('active', !specifiedBall && !game.coachPickMode);
+    }
+    if (btnPick) {
+      btnPick.classList.toggle('picking', !!game.coachPickMode);
+      btnPick.classList.toggle('active', !!specifiedBall && !game.coachPickMode);
+      btnPick.textContent = game.coachPickMode ? '🎯 点击台面球…' : '🎯 点选台面球';
+    }
+
+    // 彩球阶段或自由球阶段提供快速彩球指定按钮
+    if (ballPicksEl) {
+      const showColors = game.targetStage === 'ANY_COLOR' || game.freeBallActive;
+      const activeColors = showColors
+        ? COLOR_ORDER.map((c) => balls.find((b) => b.type === c && b.state === 'ACTIVE')).filter(Boolean)
+        : [];
+      if (activeColors.length > 0) {
+        ballPicksEl.classList.add('show');
+        ballPicksEl.innerHTML = activeColors
+          .map((b) => {
+            const info = BALL_INFO[b.type];
+            const activeCls = game.coachTargetBallId === b.id ? ' active' : '';
+            return `<button class="coach-ball-btn${activeCls}" type="button" data-ball-id="${b.id}" title="指定 AI 计算${info.name}"><span class="coach-dot" style="background:${info.css}"></span>${info.name.replace('球', '')}</button>`;
+          })
+          .join('');
+      } else {
+        ballPicksEl.classList.remove('show');
+        ballPicksEl.innerHTML = '';
+      }
+    }
+
+    // 若指定球存在多个可进袋口，允许一键切换袋口
+    if (pocketPicksEl) {
+      const plan = game.coachPlan;
+      const viable =
+        specifiedBall &&
+        plan &&
+        plan.targetId === specifiedBall.id &&
+        Array.isArray(plan.viablePocketIds)
+          ? plan.viablePocketIds
+          : [];
+      if (viable.length >= 2) {
+        pocketPicksEl.classList.add('show');
+        const autoCls = !game.coachPocketId ? ' active' : '';
+        const chips = [
+          `<button class="coach-pocket-btn${autoCls}" type="button" data-pocket-id="" title="由 AI 自动选择最优袋口">最佳袋口</button>`,
+          ...viable.map((pid) => {
+            const cls = game.coachPocketId === pid ? ' active' : '';
+            const label = POCKET_SHORT_NAMES[pid] || pid;
+            return `<button class="coach-pocket-btn${cls}" type="button" data-pocket-id="${pid}" title="指定打进${POCKET_NAMES[pid] || pid}">${label}</button>`;
+          })
+        ];
+        pocketPicksEl.innerHTML = chips.join('');
+      } else {
+        pocketPicksEl.classList.remove('show');
+        pocketPicksEl.innerHTML = '';
+      }
+    }
+
+    if (targetHintEl) {
+      targetHintEl.classList.toggle('picking', !!game.coachPickMode);
+      if (game.coachPickMode) {
+        targetHintEl.textContent = '请直接单击台面任意球（按 Esc 取消点选）';
+      } else if (specifiedBall) {
+        targetHintEl.textContent = '单击其他球可立即切换，或点「一键套用」对齐该球';
+      } else {
+        targetHintEl.textContent = '单击台面任意球即可指定计算目标';
+      }
+    }
+  }
+
+  function setPickMode(active, silent = false) {
+    const isHumanAiming = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
+    const next = !!active && game.showCoach && isHumanAiming;
+    game.coachPickMode = next;
+    document.body.classList.toggle('coach-pick-mode', next);
+    renderTargetSelector();
+    if (next && !silent) {
+      showToast('请单击台面任意球，AI 将为该球计算最佳方案（按 Esc 取消）', 'info', 2600);
+    }
+  }
+
+  function resetTarget() {
+    game.coachTargetBallId = null;
+    game.coachPocketId = null;
+    game.coachPickMode = false;
+    document.body.classList.remove('coach-pick-mode');
+    renderTargetSelector();
+  }
 
   function runCoachSync(currentJob, payload) {
     clearTimeout(coachFallbackTimer);
@@ -133,10 +269,17 @@ export function createCoachController({
     const isHumanAiming = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
     if (!game.showCoach || !isHumanAiming) {
       panel.classList.remove('open');
+      if (game.coachPickMode) {
+        game.coachPickMode = false;
+        document.body.classList.remove('coach-pick-mode');
+      }
       clearVisuals();
+      updateApplyButtonState();
       return;
     }
     panel.classList.add('open');
+    renderTargetSelector();
+    updateApplyButtonState();
 
     const plan = game.coachPlan;
     const cueBall = getCueBall();
@@ -149,14 +292,34 @@ export function createCoachController({
     const targetBall = balls.find((b) => b.id === plan.targetId);
     const tInfo = BALL_INFO[plan.targetType] || BALL_INFO.red;
     const pName = plan.pocketId ? (POCKET_NAMES[plan.pocketId] || plan.pocketId) : '防守贴球';
+    const isSpecified = !!plan.specifiedTargetId;
+    const isIllegal = plan.isLegalTarget === false;
+
+    badge.classList.remove('safety', 'warn');
 
     if (plan.mode === 'POT') {
-      badge.textContent = plan.stableCount >= 2 ? '高把握进攻' : '推荐进攻';
-      badge.classList.remove('safety');
+      if (isIllegal) {
+        badge.textContent = '非合法 · 可进袋';
+        badge.classList.add('warn');
+      } else if (isSpecified) {
+        badge.textContent = plan.stableCount >= 2 ? '指定 · 高把握' : '指定 · 进攻';
+      } else {
+        badge.textContent = plan.stableCount >= 2 ? '高把握进攻' : '推荐进攻';
+      }
       targetEl.innerHTML = `<span class="coach-dot" style="background:${tInfo.css}"></span>${tInfo.name} → ${pName}`;
+    } else if (plan.isEscape) {
+      badge.textContent = isIllegal ? '非合法 · 解球' : '一库解球';
+      badge.classList.add(isIllegal ? 'warn' : 'safety');
+      targetEl.innerHTML = `<span class="coach-dot" style="background:${tInfo.css}"></span>吃库解${tInfo.name}`;
+    } else if (plan.noCleanPath) {
+      badge.textContent = '线路受阻';
+      badge.classList.add('warn');
+      targetEl.innerHTML = `<span class="coach-dot" style="background:${tInfo.css}"></span>${tInfo.name}（直线被挡）`;
     } else {
-      badge.textContent = '推荐安全球';
-      badge.classList.add('safety');
+      badge.textContent = isIllegal
+        ? '非合法 · 贴球'
+        : (isSpecified ? '指定 · 安全球' : '推荐安全球');
+      badge.classList.add(isIllegal ? 'warn' : 'safety');
       targetEl.innerHTML = `<span class="coach-dot" style="background:${tInfo.css}"></span>轻蹭${tInfo.name}回防守区`;
     }
 
@@ -166,6 +329,10 @@ export function createCoachController({
       nextEl.innerHTML = `<span class="coach-dot" style="background:${nInfo.css}"></span>${nInfo.name} → ${npName}`;
     } else if (plan.mode === 'POT') {
       nextEl.textContent = '清台 / 自由衔接';
+    } else if (plan.isEscape) {
+      nextEl.textContent = '反弹触球后防守';
+    } else if (plan.noCleanPath) {
+      nextEl.textContent = '无直接进球或一库线路';
     } else {
       nextEl.textContent = '母球回开球区做安全球';
     }
@@ -204,6 +371,7 @@ export function createCoachController({
     ]);
     coachAimLine.computeLineDistances();
     coachGhostRing.position.set(plan.gx, yRing, plan.gz);
+    coachGhostRing.visible = !plan.isEscape;
 
     if (targetBall && targetBall.state === 'ACTIVE') {
       coachTargetRing.position.set(targetBall.x, yRing, targetBall.z);
@@ -265,7 +433,16 @@ export function createCoachController({
   function syncVisibility() {
     const isAiTurn = game.mode === 'ai' && game.currentPlayer === 1;
     panel.classList.toggle('open', game.showCoach && !isAiTurn);
-    if (isAiTurn) clearVisuals();
+    if (!game.showCoach || isAiTurn) {
+      if (game.coachPickMode) {
+        game.coachPickMode = false;
+        document.body.classList.remove('coach-pick-mode');
+      }
+      clearVisuals();
+    } else {
+      renderTargetSelector();
+    }
+    updateApplyButtonState();
   }
 
   function requestPlan() {
@@ -274,16 +451,30 @@ export function createCoachController({
     const isHumanAiming = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
     if (!game.showCoach || !isHumanAiming || !cueBall || cueBall.state !== 'ACTIVE') {
       clearVisuals();
+      updateApplyButtonState();
       return;
+    }
+
+    const balls = getBalls();
+    if (game.coachTargetBallId) {
+      const stillActive = balls.some(
+        (b) => b.id === game.coachTargetBallId && b.state === 'ACTIVE' && b.type !== 'cue'
+      );
+      if (!stillActive) {
+        game.coachTargetBallId = null;
+        game.coachPocketId = null;
+      }
     }
 
     jobId++;
     const currentJob = jobId;
     game.coachBusy = true;
     badge.textContent = '推演中…';
-    badge.classList.remove('safety');
+    badge.classList.remove('safety', 'warn');
+    renderTargetSelector();
+    updateApplyButtonState();
 
-    const snapshot = getBalls().map((b) => ({
+    const snapshot = balls.map((b) => ({
       id: b.id,
       type: b.type,
       value: b.value,
@@ -294,7 +485,10 @@ export function createCoachController({
     const payload = {
       balls: snapshot,
       targetStage: game.targetStage,
-      seqColorIndex: game.seqColorIndex
+      seqColorIndex: game.seqColorIndex,
+      freeBallActive: !!game.freeBallActive,
+      specifiedTargetId: game.coachTargetBallId || null,
+      specifiedPocketId: game.coachTargetBallId ? (game.coachPocketId || null) : null
     };
 
     clearTimeout(coachFallbackTimer);
@@ -313,6 +507,61 @@ export function createCoachController({
     } else {
       setTimeout(() => runCoachSync(currentJob, payload), 0);
     }
+  }
+
+  function setTargetBall(ballId, { silent = false } = {}) {
+    const balls = getBalls();
+    const target = ballId
+      ? balls.find((b) => b.id === ballId && b.state === 'ACTIVE' && b.type !== 'cue')
+      : null;
+
+    game.coachPickMode = false;
+    document.body.classList.remove('coach-pick-mode');
+
+    if (!target) {
+      game.coachTargetBallId = null;
+      game.coachPocketId = null;
+      game.coachPlan = null;
+      if (game.showCoach) {
+        requestPlan();
+      } else {
+        renderTargetSelector();
+      }
+      if (!silent) {
+        showToast('已切换回 AI 自动选球模式', 'info', 1800);
+      }
+      return;
+    }
+
+    const changed = game.coachTargetBallId !== target.id;
+    game.coachTargetBallId = target.id;
+    if (changed) {
+      game.coachPocketId = null;
+    }
+    game.coachPlan = null;
+    if (game.showCoach) {
+      requestPlan();
+    } else {
+      renderTargetSelector();
+    }
+    if (!silent) {
+      const info = BALL_INFO[target.type] || BALL_INFO.red;
+      const legal = isLegalTargetBall ? isLegalTargetBall(target) : true;
+      showToast(
+        legal
+          ? `AI 正在为指定目标【${info.name}】计算最佳线路…`
+          : `AI 正在为【${info.name}】计算线路（注意：非当前合法目标球）`,
+        legal ? 'info' : 'foul',
+        2200
+      );
+    }
+  }
+
+  function setTargetPocket(pocketId) {
+    if (!game.coachTargetBallId) return;
+    game.coachPocketId = pocketId || null;
+    game.coachPlan = null;
+    requestPlan();
   }
 
   function requestOpponentShot(payload, callback) {
@@ -339,33 +588,71 @@ export function createCoachController({
   function toggle() {
     game.showCoach = !game.showCoach;
     btnCoach.classList.toggle('toggle-on', game.showCoach);
-    syncVisibility();
     if (game.showCoach) {
+      if (!game.coachTargetBallId && game.selectedTargetBallId) {
+        const sel = getBalls().find(
+          (b) => b.id === game.selectedTargetBallId && b.state === 'ACTIVE' && b.type !== 'cue'
+        );
+        if (sel) {
+          game.coachTargetBallId = sel.id;
+          game.coachPocketId = null;
+        }
+      }
+      syncVisibility();
       requestPlan();
     } else {
+      setPickMode(false, true);
+      syncVisibility();
       clearVisuals();
     }
   }
 
   function apply() {
-    if (!game.coachPlan || game.phase !== 'AIMING') return;
+    if (game.coachBusy || !game.coachPlan || game.phase !== 'AIMING') return;
     if (game.mode === 'ai' && game.currentPlayer === 1) return;
-    onApplyRecommendation(game.coachPlan);
+    const plan = game.coachPlan;
+    onApplyRecommendation(plan);
     updateAngleDelta();
+    const tName = (BALL_INFO[plan.targetType] || BALL_INFO.red).name;
+    const prefix = plan.specifiedTargetId ? `已套用指定目标【${tName}】方案` : `已套用 AI 推荐方案`;
     showToast(
-      `已套用 AI 推荐角度与击打点，下拉或按空格至 ${Math.round(game.coachPlan.power * 100)}% 力度出杆！`,
-      'info',
+      `${prefix}，下拉或按空格至 ${Math.round(plan.power * 100)}% 力度出杆！`,
+      plan.isLegalTarget === false ? 'foul' : 'info',
       2600
     );
   }
 
   btnCoach.addEventListener('click', toggle);
-  document.getElementById('btn-coach-apply').addEventListener('click', apply);
+  btnApply.addEventListener('click', apply);
   document.getElementById('btn-coach-recalc').addEventListener('click', requestPlan);
+  if (btnAuto) {
+    btnAuto.addEventListener('click', () => setTargetBall(null));
+  }
+  if (btnPick) {
+    btnPick.addEventListener('click', () => setPickMode(!game.coachPickMode));
+  }
+  if (ballPicksEl) {
+    ballPicksEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-ball-id]');
+      if (!btn) return;
+      setTargetBall(btn.dataset.ballId);
+    });
+  }
+  if (pocketPicksEl) {
+    pocketPicksEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-pocket-id]');
+      if (!btn) return;
+      setTargetPocket(btn.dataset.pocketId || null);
+    });
+  }
 
   return {
     requestPlan,
     requestOpponentShot,
+    setTargetBall,
+    setTargetPocket,
+    setPickMode,
+    resetTarget,
     syncVisibility,
     clearVisuals,
     renderOverlay,
@@ -373,3 +660,4 @@ export function createCoachController({
     toggle
   };
 }
+

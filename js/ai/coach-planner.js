@@ -44,12 +44,16 @@ function knuckleClearance(x1, z1, x2, z2) {
   return minMargin;
 }
 
-export function getLegalTargets(simBalls, targetStage, seqColorIndex) {
+export function getLegalTargets(simBalls, targetStage, seqColorIndex, freeBallActive = false) {
   const out = [];
   const seqColor = COLOR_ORDER[seqColorIndex];
   for (let i = 0; i < simBalls.length; i++) {
     const b = simBalls[i];
     if (b.state !== 'ACTIVE' || b.type === 'cue') continue;
+    if (freeBallActive) {
+      out.push(b);
+      continue;
+    }
     if (targetStage === 'RED' && b.type === 'red') out.push(b);
     else if (targetStage === 'ANY_COLOR' && b.type !== 'red') out.push(b);
     else if (targetStage === 'COLOR_SEQ' && b.type === seqColor) out.push(b);
@@ -78,8 +82,25 @@ function getNextStageInfo(simBalls, currentStage, seqColorIndex) {
   return { stage: 'COLOR_SEQ', seqIdx: nextIdx };
 }
 
-export function evaluateGeometricPots(simBalls, cueX, cueZ, cueId, targets, preferHighValue = false) {
+function compensateAimForSquirt(effAngle, power, spinX) {
+  if (!spinX) return effAngle;
+  const p = Math.max(0, Math.min(1, power));
+  const squirt = -spinX * 0.0045 * Math.min(1, p + 0.25);
+  return effAngle - squirt;
+}
+
+export function evaluateGeometricPots(
+  simBalls,
+  cueX,
+  cueZ,
+  cueId,
+  targets,
+  preferHighValue = false,
+  options = null
+) {
   const D = SPEC.ballDiameter;
+  const minCutCos = options && typeof options.minCutCos === 'number' ? options.minCutCos : 0.36;
+  const minKnuckleMargin = options && typeof options.minKnuckleMargin === 'number' ? options.minKnuckleMargin : -0.008;
   const candidates = [];
 
   for (let ti = 0; ti < targets.length; ti++) {
@@ -110,13 +131,13 @@ export function evaluateGeometricPots(simBalls, cueX, cueZ, cueId, targets, pref
       const cuz = cueToGZ / distCue;
 
       const cutCos = cux * ux + cuz * uz;
-      if (cutCos < 0.36) continue;
+      if (cutCos < minCutCos) continue;
 
       if (!isPathClear(simBalls, cueX, cueZ, gx, gz, cueId, target.id)) continue;
       if (!isPathClear(simBalls, target.x, target.z, p.cx, p.cz, cueId, target.id)) continue;
 
       const knMargin = knuckleClearance(target.x, target.z, p.cx, p.cz);
-      if (knMargin < -0.008) continue;
+      if (knMargin < minKnuckleMargin) continue;
 
       const pocketBonus = p.type === 'middle' ? (cutCos > 0.7 ? 6 : -8) : 0;
       const valueBonus = preferHighValue ? target.value * 4.5 : target.value * 1.5;
@@ -160,17 +181,17 @@ function respotPottedColorSim(simBalls, ball) {
   }
 }
 
-function evaluateNextPosition(simBalls, cue, currentStage, seqColorIndex, targetBall) {
+function evaluateNextPosition(simBalls, cue, currentStage, seqColorIndex, targetBall, freeBallActive = false) {
   if (!cue || cue.state !== 'ACTIVE') return { score: -999, nextBest: null };
 
   const redsNow = simBalls.filter((b) => b.type === 'red' && b.state === 'ACTIVE').length;
-  if (currentStage === 'ANY_COLOR' && redsNow > 0 && targetBall.type !== 'red') {
+  if ((currentStage === 'ANY_COLOR' || freeBallActive) && redsNow > 0 && targetBall.type !== 'red') {
     const pottedObj = simBalls.find((b) => b.id === targetBall.id);
     if (pottedObj) respotPottedColorSim(simBalls, pottedObj);
   }
 
   const nextInfo = getNextStageInfo(simBalls, currentStage, seqColorIndex);
-  const nextTargets = getLegalTargets(simBalls, nextInfo.stage, nextInfo.seqIdx);
+  const nextTargets = getLegalTargets(simBalls, nextInfo.stage, nextInfo.seqIdx, false);
   if (nextTargets.length === 0) {
     return { score: 80, nextBest: null };
   }
@@ -199,30 +220,120 @@ function evaluateNextPosition(simBalls, cue, currentStage, seqColorIndex, target
   };
 }
 
+function isIllegalExtraPot(res, targetId, snapshotBalls, targetStage, cueId) {
+  if (res.pocketedIds.includes(cueId)) return true;
+  return res.pocketedIds.some((id) => {
+    if (id === targetId) return false;
+    const b = snapshotBalls.find((x) => x.id === id);
+    return !(targetStage === 'RED' && b && b.type === 'red');
+  });
+}
+
+function searchOneCushionEscape(snapshotBalls, cue, target, targetStage, seqColorIndex) {
+  const maxX = SPEC.halfW - SPEC.ballRadius;
+  const maxZ = SPEC.halfL - SPEC.ballRadius;
+  const mirrors = [
+    { x: -2 * maxX - target.x, z: target.z },
+    { x: 2 * maxX - target.x, z: target.z },
+    { x: target.x, z: -2 * maxZ - target.z },
+    { x: target.x, z: 2 * maxZ - target.z }
+  ];
+
+  let bestEscape = null;
+  for (let mi = 0; mi < mirrors.length; mi++) {
+    const m = mirrors[mi];
+    const baseAng = Math.atan2(m.z - cue.z, m.x - cue.x);
+    for (const offset of [0, -0.02, 0.02, -0.045, 0.045]) {
+      for (const pwr of [0.46, 0.62]) {
+        const ang = baseAng + offset;
+        const res = simulateShotHeadless(snapshotBalls, ang, pwr, 0, 0, true);
+        if (res.firstHitId !== target.id || res.pocketedIds.includes(cue.id)) continue;
+
+        const nextTargets = getLegalTargets(res.simBalls, targetStage, seqColorIndex, false);
+        let clearLines = 0;
+        for (let k = 0; k < nextTargets.length; k++) {
+          const nt = nextTargets[k];
+          if (isPathClear(res.simBalls, res.cue.x, res.cue.z, nt.x, nt.z, res.cue.id, nt.id)) {
+            clearLines++;
+            if (clearLines >= 3) break;
+          }
+        }
+        const snookerBonus = clearLines === 0 ? 75 : (clearLines === 1 ? 20 : 0);
+        const potBonus = res.pocketedIds.includes(target.id) ? 120 : 0;
+        const score = potBonus + snookerBonus + res.cue.z * 32 - Math.abs(offset) * 180;
+        if (!bestEscape || score > bestEscape.score) {
+          bestEscape = {
+            angle: ang,
+            power: pwr,
+            res,
+            clearLines,
+            score
+          };
+        }
+      }
+    }
+  }
+  return bestEscape;
+}
+
 /**
  * 两阶段 AI 智能指导规划器：
- * 1) 几何粗筛 Top 5 好打目标球与袋口；
+ * 1) 几何粗筛 Top 5 好打目标球与袋口（若指定了目标球，则仅围绕该球放宽切角做全袋口搜索）；
  * 2) 无头物理网格搜索 (power, spinY, spinX) + 下一杆走位评估 + 局部精修与角度容错校验。
  */
 export function computeCoachPlan(payload) {
-  const { balls: snapshotBalls, targetStage, seqColorIndex } = payload;
+  const {
+    balls: snapshotBalls,
+    targetStage,
+    seqColorIndex,
+    freeBallActive = false,
+    specifiedTargetId = null,
+    specifiedPocketId = null
+  } = payload;
   const cue = snapshotBalls.find((b) => b.type === 'cue');
   if (!cue || cue.state !== 'ACTIVE') return null;
 
-  const legal = getLegalTargets(snapshotBalls, targetStage, seqColorIndex);
-  if (legal.length === 0) return null;
+  const legal = getLegalTargets(snapshotBalls, targetStage, seqColorIndex, freeBallActive);
 
-  const geoCands = evaluateGeometricPots(
+  let specifiedBall = null;
+  if (specifiedTargetId) {
+    specifiedBall =
+      snapshotBalls.find((b) => b.id === specifiedTargetId && b.state === 'ACTIVE' && b.type !== 'cue') || null;
+  }
+
+  const isSpecified = !!specifiedBall;
+  const isLegalTarget = isSpecified ? legal.some((b) => b.id === specifiedBall.id) : true;
+  const searchTargets = isSpecified ? [specifiedBall] : legal;
+  if (searchTargets.length === 0) return null;
+
+  const geoOptions = isSpecified ? { minCutCos: 0.14, minKnuckleMargin: -0.015 } : null;
+  const allGeoCands = evaluateGeometricPots(
     snapshotBalls,
     cue.x,
     cue.z,
     cue.id,
-    legal,
-    targetStage === 'ANY_COLOR'
+    searchTargets,
+    !isSpecified && targetStage === 'ANY_COLOR',
+    geoOptions
   );
 
-  const topK = geoCands.slice(0, 5);
-  const coarsePowers = [0.18, 0.28, 0.40, 0.54, 0.70];
+  const viablePocketIds = isSpecified
+    ? [...new Set(allGeoCands.map((c) => c.pocket.id))]
+    : [];
+
+  let activePocketId = specifiedPocketId;
+  let geoCands = allGeoCands;
+  if (isSpecified && activePocketId) {
+    const filtered = allGeoCands.filter((c) => c.pocket.id === activePocketId);
+    if (filtered.length > 0) {
+      geoCands = filtered;
+    } else {
+      activePocketId = null;
+    }
+  }
+
+  const topK = geoCands.slice(0, isSpecified ? 6 : 5);
+  const coarsePowers = isSpecified ? [0.18, 0.28, 0.40, 0.54, 0.70, 0.84] : [0.18, 0.28, 0.40, 0.54, 0.70];
   const coarseSpinYs = [-0.75, -0.35, 0, 0.35, 0.75];
 
   let bestOverall = null;
@@ -241,24 +352,20 @@ export function computeCoachPlan(payload) {
 
         for (let sxi = 0; sxi < spinXs.length; sxi++) {
           const spinX = spinXs[sxi];
-          const res = simulateShotHeadless(snapshotBalls, cand.angle, power, spinX, spinY, false);
+          const aimAng = compensateAimForSquirt(cand.angle, power, spinX);
+          const res = simulateShotHeadless(snapshotBalls, aimAng, power, spinX, spinY, false);
 
           if (res.firstHitId !== cand.target.id) continue;
           if (!res.pocketedIds.includes(cand.target.id)) continue;
-          if (res.pocketedIds.includes(cue.id)) continue;
-          const illegalPocketed = res.pocketedIds.some((id) => {
-            if (id === cand.target.id) return false;
-            const b = snapshotBalls.find((x) => x.id === id);
-            return !(targetStage === 'RED' && b && b.type === 'red');
-          });
-          if (illegalPocketed) continue;
+          if (isIllegalExtraPot(res, cand.target.id, snapshotBalls, targetStage, cue.id)) continue;
 
           const posEval = evaluateNextPosition(
             res.simBalls,
             res.cue,
             targetStage,
             seqColorIndex,
-            cand.target
+            cand.target,
+            freeBallActive
           );
           const execEase = -Math.abs(spinX) * 6 - Math.max(0, power - 0.68) * 20;
           const totalScore = cand.potScore * 0.45 + posEval.score * 0.55 + execEase;
@@ -266,6 +373,7 @@ export function computeCoachPlan(payload) {
           if (topPlans.length < 3 || totalScore > topPlans[topPlans.length - 1].totalScore) {
             topPlans.push({
               cand,
+              baseEffAngle: cand.angle,
               power,
               spinX,
               spinY,
@@ -274,6 +382,50 @@ export function computeCoachPlan(payload) {
             });
             topPlans.sort((a, b) => b.totalScore - a.totalScore);
             if (topPlans.length > 3) topPlans.pop();
+          }
+        }
+      }
+    }
+  }
+
+  // 指定目标球时，若几何幽灵球角度因薄切碰撞偏移未直接命中，补做小角度偏移扫描
+  if (isSpecified && topPlans.length === 0 && topK.length > 0) {
+    const scanCands = topK.slice(0, 3);
+    const angleOffsets = [-0.012, -0.006, 0.006, 0.012];
+    const scanPowers = [0.34, 0.52, 0.72];
+    for (let ci = 0; ci < scanCands.length; ci++) {
+      const cand = scanCands[ci];
+      for (const da of angleOffsets) {
+        for (const pwr of scanPowers) {
+          for (const sy of [-0.35, 0, 0.35]) {
+            const effAng = cand.angle + da;
+            const res = simulateShotHeadless(snapshotBalls, effAng, pwr, 0, sy, false);
+            if (res.firstHitId !== cand.target.id) continue;
+            if (!res.pocketedIds.includes(cand.target.id)) continue;
+            if (isIllegalExtraPot(res, cand.target.id, snapshotBalls, targetStage, cue.id)) continue;
+
+            const posEval = evaluateNextPosition(
+              res.simBalls,
+              res.cue,
+              targetStage,
+              seqColorIndex,
+              cand.target,
+              freeBallActive
+            );
+            const totalScore = cand.potScore * 0.45 + posEval.score * 0.55 - Math.abs(da) * 800;
+            if (topPlans.length < 3 || totalScore > topPlans[topPlans.length - 1].totalScore) {
+              topPlans.push({
+                cand,
+                baseEffAngle: effAng,
+                power: pwr,
+                spinX: 0,
+                spinY: sy,
+                totalScore,
+                nextBest: posEval.nextBest
+              });
+              topPlans.sort((a, b) => b.totalScore - a.totalScore);
+              if (topPlans.length > 3) topPlans.pop();
+            }
           }
         }
       }
@@ -290,11 +442,12 @@ export function computeCoachPlan(payload) {
       const p = Math.max(0.18, Math.min(0.88, rp));
       for (const rsy of refineSpinYs) {
         const sy = Math.max(-0.9, Math.min(0.9, rsy));
-        const res = simulateShotHeadless(snapshotBalls, base.cand.angle, p, base.spinX, sy, false);
+        const aimAng = compensateAimForSquirt(base.baseEffAngle, p, base.spinX);
+        const res = simulateShotHeadless(snapshotBalls, aimAng, p, base.spinX, sy, false);
         if (
           res.firstHitId !== base.cand.target.id ||
           !res.pocketedIds.includes(base.cand.target.id) ||
-          res.pocketedIds.includes(cue.id)
+          isIllegalExtraPot(res, base.cand.target.id, snapshotBalls, targetStage, cue.id)
         ) {
           continue;
         }
@@ -303,7 +456,7 @@ export function computeCoachPlan(payload) {
         for (const da of [-0.0035, 0.0035]) {
           const chk = simulateShotHeadless(
             snapshotBalls,
-            base.cand.angle + da,
+            aimAng + da,
             p,
             base.spinX,
             sy,
@@ -323,7 +476,8 @@ export function computeCoachPlan(payload) {
           res.cue,
           targetStage,
           seqColorIndex,
-          base.cand.target
+          base.cand.target,
+          freeBallActive
         );
         const execEase = -Math.abs(base.spinX) * 6 - Math.max(0, p - 0.68) * 20;
         const finalScore = base.cand.potScore * 0.45 + posEval.score * 0.55 + execEase + stableCount * 10;
@@ -331,7 +485,7 @@ export function computeCoachPlan(payload) {
         if (!bestOverall || finalScore > bestOverall.finalScore) {
           bestOverall = {
             cand: base.cand,
-            angle: base.cand.angle,
+            angle: aimAng,
             power: p,
             spinX: base.spinX,
             spinY: sy,
@@ -355,6 +509,10 @@ export function computeCoachPlan(payload) {
     );
     return {
       mode: 'POT',
+      specifiedTargetId: isSpecified ? specifiedBall.id : null,
+      specifiedPocketId: isSpecified ? activePocketId : null,
+      viablePocketIds,
+      isLegalTarget,
       targetId: bestOverall.cand.target.id,
       targetType: bestOverall.cand.target.type,
       pocketId: bestOverall.cand.pocket.id,
@@ -375,17 +533,23 @@ export function computeCoachPlan(payload) {
 
   // 兜底：无高把握进攻线路时，优先尝试做斯诺克（遮挡对手直线）或把母球送回开球区做安全球
   let bestSafe = null;
-  for (let i = 0; i < Math.min(6, legal.length); i++) {
-    const t = legal[i];
+  const safetyTargets = isSpecified ? [specifiedBall] : legal.slice(0, 6);
+  const safetyOffsets = isSpecified
+    ? [0, -0.024, 0.024, -0.048, 0.048, -0.075, 0.075]
+    : [0, -0.028, 0.028, -0.055, 0.055];
+  const safetyPowers = isSpecified ? [0.26, 0.38, 0.52] : [0.30, 0.42];
+
+  for (let i = 0; i < safetyTargets.length; i++) {
+    const t = safetyTargets[i];
     const baseAng = Math.atan2(t.z - cue.z, t.x - cue.x);
-    for (const offset of [0, -0.028, 0.028, -0.055, 0.055]) {
-      for (const pwr of [0.30, 0.42]) {
+    for (const offset of safetyOffsets) {
+      for (const pwr of safetyPowers) {
         const ang = baseAng + offset;
         const res = simulateShotHeadless(snapshotBalls, ang, pwr, 0, -0.15, true);
         if (res.firstHitId !== t.id || res.pocketedIds.includes(cue.id)) continue;
 
         // 检查击球后对手是否被做斯诺克（看不到任何合法目标球）
-        const nextTargets = getLegalTargets(res.simBalls, targetStage, seqColorIndex);
+        const nextTargets = getLegalTargets(res.simBalls, targetStage, seqColorIndex, false);
         let clearLines = 0;
         for (let k = 0; k < nextTargets.length; k++) {
           const nt = nextTargets[k];
@@ -400,6 +564,10 @@ export function computeCoachPlan(payload) {
         if (!bestSafe || safeScore > bestSafe.safeScore) {
           bestSafe = {
             mode: 'SAFETY',
+            specifiedTargetId: isSpecified ? specifiedBall.id : null,
+            specifiedPocketId: null,
+            viablePocketIds,
+            isLegalTarget,
             targetId: t.id,
             targetType: t.type,
             pocketId: null,
@@ -423,10 +591,46 @@ export function computeCoachPlan(payload) {
   }
 
   if (bestSafe) return bestSafe;
-  const fallback = legal[0];
+
+  // 若指定目标球直线被完全遮挡，尝试一库解球路线
+  if (isSpecified) {
+    const escape = searchOneCushionEscape(snapshotBalls, cue, specifiedBall, targetStage, seqColorIndex);
+    if (escape) {
+      return {
+        mode: 'SAFETY',
+        isEscape: true,
+        specifiedTargetId: specifiedBall.id,
+        specifiedPocketId: null,
+        viablePocketIds,
+        isLegalTarget,
+        targetId: specifiedBall.id,
+        targetType: specifiedBall.type,
+        pocketId: null,
+        gx: cue.x + Math.cos(escape.angle) * 0.35,
+        gz: cue.z + Math.sin(escape.angle) * 0.35,
+        angle: escape.angle,
+        power: escape.power,
+        spinX: 0,
+        spinY: 0,
+        stableCount: escape.clearLines === 0 ? 3 : 2,
+        cuePath: escape.res.cuePath,
+        cueEnd: [escape.res.cue.x, escape.res.cue.z],
+        nextTargetId: null,
+        nextTargetType: null,
+        nextPocketId: null
+      };
+    }
+  }
+
+  const fallback = searchTargets[0];
   const fbAng = Math.atan2(fallback.z - cue.z, fallback.x - cue.x);
   return {
     mode: 'SAFETY',
+    noCleanPath: isSpecified,
+    specifiedTargetId: isSpecified ? specifiedBall.id : null,
+    specifiedPocketId: null,
+    viablePocketIds,
+    isLegalTarget,
     targetId: fallback.id,
     targetType: fallback.type,
     pocketId: null,
