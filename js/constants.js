@@ -90,11 +90,14 @@ export const POCKET_NAMES = {
 };
 
 export const PHYS_SUBSTEPS = 12;
+export const PHYS_FIXED_DT = 1 / 240;    // 主循环与 AI 无头推演共用的统一固定物理步长
 export const ROLLING_DECEL = 0.34;       // 世锦赛快速羊毛台泥真实滚动阻力 (m/s^2)
-export const SLIDE_SPIN_ACCEL = 1.85;    // 高低杆自旋与台泥摩擦转化为加速度的速率
+export const SLIDE_FRICTION_ACCEL = 1.75; // 台泥滑动摩擦加速度 (μ_slide * g)，驱动滑动→滚动与高低杆效果
+export const SLIDE_SPIN_ACCEL = 1.85;    // 兼容导出
 export const SIDE_SPIN_DECAY = 1.35;     // 侧旋衰减速率
 export const BALL_RESTITUTION = 0.945;   // 酚醛树脂球高弹性系数
 export const CUSHION_RESTITUTION = 0.78; // L77 天然橡胶库边弹性系数
+export const CUSHION_TANGENT_FRICTION = 0.14; // 库边切向摩擦系数
 
 // =========================================================================
 // 6. 精确物理碰撞几何定义（与 3D 库边和 12 个圆弧库角 0 误差对齐！）

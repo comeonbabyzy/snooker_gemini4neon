@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { SPEC, POCKETS, POCKET_NAMES, BALL_INFO } from '../constants.js';
-import { computeCoachPlan } from './coach-planner.js';
+import { computeCoachPlan, computeOpponentAIShot } from './coach-planner.js';
 
 function formatSpinAdvice(sx, sy) {
   const vPct = Math.round(Math.abs(sy) * 100);
   const hPct = Math.round(Math.abs(sx) * 100);
-  const vText = sy > 0.12 ? `高杆 +${vPct}%` : (sy < -0.12 ? `低杆 -${vPct}%` : '中杆');
-  const hText = sx > 0.12 ? `右塞 ${hPct}%` : (sx < -0.12 ? `左塞 ${hPct}%` : '无塞');
+  const vText = sy > 0.03 ? `高杆 +${vPct}%` : (sy < -0.03 ? `低杆 -${vPct}%` : '中杆');
+  const hText = sx > 0.03 ? `右塞 ${hPct}%` : (sx < -0.03 ? `左塞 ${hPct}%` : '无塞');
   return `${vText} · ${hText}`;
 }
 
@@ -22,6 +22,12 @@ export function createCoachController({
   let worker = null;
   let workerBroken = false;
   let jobId = 0;
+  let pendingCoachJob = null;
+  let coachFallbackTimer = null;
+
+  let oppJobId = 0;
+  let pendingOppJob = null;
+  let oppFallbackTimer = null;
 
   const panel = document.getElementById('coach-panel');
   const badge = document.getElementById('coach-badge');
@@ -34,20 +40,66 @@ export function createCoachController({
   const powerMark = document.getElementById('power-coach-mark');
   const btnCoach = document.getElementById('btn-coach');
 
+  function runCoachSync(currentJob, payload) {
+    clearTimeout(coachFallbackTimer);
+    coachFallbackTimer = null;
+    if (pendingCoachJob && pendingCoachJob.jobId === currentJob) {
+      pendingCoachJob = null;
+    }
+    if (currentJob !== jobId) return;
+    game.coachBusy = false;
+    game.coachPlan = computeCoachPlan(payload);
+    renderOverlay();
+  }
+
+  function runOpponentSync(currentJob, payload, callback) {
+    clearTimeout(oppFallbackTimer);
+    oppFallbackTimer = null;
+    if (pendingOppJob && pendingOppJob.jobId === currentJob) {
+      pendingOppJob = null;
+    }
+    if (currentJob !== oppJobId) return;
+    const shot = computeOpponentAIShot(payload.balls, payload.targetStage, payload.seqColorIndex, payload.difficulty);
+    callback(shot);
+  }
+
   function ensureWorker() {
     if (worker || workerBroken) return worker;
     try {
       worker = new Worker(new URL('./coach.worker.js', import.meta.url), { type: 'module' });
       worker.onmessage = (e) => {
-        if (!e.data || e.data.type !== 'RESULT') return;
-        if (e.data.jobId !== jobId) return;
-        game.coachBusy = false;
-        game.coachPlan = e.data.plan;
-        renderOverlay();
+        if (!e.data) return;
+        if (e.data.type === 'RESULT') {
+          if (e.data.jobId !== jobId) return;
+          clearTimeout(coachFallbackTimer);
+          coachFallbackTimer = null;
+          pendingCoachJob = null;
+          game.coachBusy = false;
+          game.coachPlan = e.data.plan;
+          renderOverlay();
+        } else if (e.data.type === 'OPPONENT_RESULT') {
+          if (!pendingOppJob || e.data.jobId !== pendingOppJob.jobId) return;
+          clearTimeout(oppFallbackTimer);
+          oppFallbackTimer = null;
+          const cb = pendingOppJob.callback;
+          pendingOppJob = null;
+          cb(e.data.shot);
+        }
       };
       worker.onerror = () => {
         workerBroken = true;
         worker = null;
+        // 正在等待结果的任务立即同步兜底，避免面板卡死在“推演中…”
+        if (pendingCoachJob) {
+          const { jobId: cid, payload } = pendingCoachJob;
+          pendingCoachJob = null;
+          setTimeout(() => runCoachSync(cid, payload), 0);
+        }
+        if (pendingOppJob) {
+          const { jobId: oid, payload, callback } = pendingOppJob;
+          pendingOppJob = null;
+          setTimeout(() => runOpponentSync(oid, payload, callback), 0);
+        }
       };
     } catch {
       workerBroken = true;
@@ -210,7 +262,14 @@ export function createCoachController({
     updateAngleDelta();
   }
 
+  function syncVisibility() {
+    const isAiTurn = game.mode === 'ai' && game.currentPlayer === 1;
+    panel.classList.toggle('open', game.showCoach && !isAiTurn);
+    if (isAiTurn) clearVisuals();
+  }
+
   function requestPlan() {
+    syncVisibility();
     const cueBall = getCueBall();
     const isHumanAiming = game.phase === 'AIMING' && (game.mode !== 'ai' || game.currentPlayer === 0);
     if (!game.showCoach || !isHumanAiming || !cueBall || cueBall.state !== 'ACTIVE') {
@@ -238,27 +297,52 @@ export function createCoachController({
       seqColorIndex: game.seqColorIndex
     };
 
+    clearTimeout(coachFallbackTimer);
+    pendingCoachJob = { jobId: currentJob, payload };
+
     const w = ensureWorker();
     if (w) {
       w.postMessage({ type: 'SOLVE', jobId: currentJob, payload });
+      coachFallbackTimer = setTimeout(() => {
+        if (pendingCoachJob && pendingCoachJob.jobId === currentJob) {
+          workerBroken = true;
+          worker = null;
+          runCoachSync(currentJob, payload);
+        }
+      }, 3500);
     } else {
-      setTimeout(() => {
-        if (currentJob !== jobId) return;
-        game.coachBusy = false;
-        game.coachPlan = computeCoachPlan(payload);
-        renderOverlay();
-      }, 0);
+      setTimeout(() => runCoachSync(currentJob, payload), 0);
+    }
+  }
+
+  function requestOpponentShot(payload, callback) {
+    oppJobId++;
+    const currentJob = oppJobId;
+    clearTimeout(oppFallbackTimer);
+    pendingOppJob = { jobId: currentJob, payload, callback };
+
+    const w = ensureWorker();
+    if (w) {
+      w.postMessage({ type: 'SOLVE_OPPONENT', jobId: currentJob, payload });
+      oppFallbackTimer = setTimeout(() => {
+        if (pendingOppJob && pendingOppJob.jobId === currentJob) {
+          workerBroken = true;
+          worker = null;
+          runOpponentSync(currentJob, payload, callback);
+        }
+      }, 3500);
+    } else {
+      setTimeout(() => runOpponentSync(currentJob, payload, callback), 0);
     }
   }
 
   function toggle() {
     game.showCoach = !game.showCoach;
     btnCoach.classList.toggle('toggle-on', game.showCoach);
+    syncVisibility();
     if (game.showCoach) {
-      panel.classList.add('open');
       requestPlan();
     } else {
-      panel.classList.remove('open');
       clearVisuals();
     }
   }
@@ -281,6 +365,8 @@ export function createCoachController({
 
   return {
     requestPlan,
+    requestOpponentShot,
+    syncVisibility,
     clearVisuals,
     renderOverlay,
     updateAngleDelta,
