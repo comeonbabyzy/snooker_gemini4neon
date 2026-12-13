@@ -6,18 +6,25 @@ import {
   SPOTS,
   BALL_INFO,
   COLOR_ORDER,
-  PHYS_SUBSTEPS
+  PHYS_FIXED_DT
 } from './constants.js';
 import { SnookerAudio } from './audio.js';
-import { stepPhysicsSubstep, computeCueVelocity } from './physics-core.js';
+import { stepPhysicsSubstep, computeCueVelocity, simulateAimPreview } from './physics-core.js';
 import {
   CLOTH_PRESETS,
   createClothBedTexture,
   createSharedMaterials
 } from './scene/textures.js';
 import { buildSnookerTable, createTableOverlays } from './scene/table.js';
-import { createCueAndAssistVisuals, traceAimRay, traceCushionPreviewPath } from './scene/cue-visuals.js';
-import { computeOpponentAIShot } from './ai/coach-planner.js';
+import {
+  createCueAndAssistVisuals,
+  traceAimRay,
+  tracePreviewPath,
+  updateArrowRibbonGeometry,
+  truncatePreviewPath,
+  updateClippedStopZone
+} from './scene/cue-visuals.js';
+import { isPathClear } from './ai/coach-planner.js';
 import { createCoachController } from './ai/coach-ui.js';
 
 const audio = new SnookerAudio();
@@ -110,8 +117,13 @@ const {
   ghostRing,
   targetDirLine,
   targetDirLineGeo,
+  targetArrowMesh,
+  targetArrowGeo,
   cueDeflectLine,
   cueDeflectLineGeo,
+  cueDeflectArrowMesh,
+  cueDeflectArrowGeo,
+  cueStopZone,
   dZoneHighlight,
   selectedTargetRing,
   coachGroup,
@@ -278,10 +290,14 @@ let shotTracker = {
 };
 
 
-function stepPhysics(frameDt) {
-  const clampedDt = Math.min(frameDt, 0.10);
-  const subSteps = Math.max(PHYS_SUBSTEPS, Math.ceil(clampedDt * 720));
-  const dt = clampedDt / subSteps;
+let physicsAccum = 0;
+
+function stepPhysics(realDt) {
+  // 使用与无头推演完全一致的 PHYS_FIXED_DT 固定步长累加器，避免低帧率下游戏变慢且保证 AI 预测零偏差
+  const clampedDt = Math.min(realDt, 0.25);
+  physicsAccum += clampedDt;
+  const maxSteps = 60;
+  let steps = 0;
   const R = SPEC.ballRadius;
   const tempAxis = new THREE.Vector3();
   const tempQuat = new THREE.Quaternion();
@@ -310,10 +326,16 @@ function stepPhysics(frameDt) {
     }
   };
 
-  for (let step = 0; step < subSteps; step++) {
-    stepPhysicsSubstep(balls, dt, callbacks);
+  while (physicsAccum >= PHYS_FIXED_DT && steps < maxSteps) {
+    stepPhysicsSubstep(balls, PHYS_FIXED_DT, callbacks);
+    physicsAccum -= PHYS_FIXED_DT;
+    steps++;
+  }
+  if (steps >= maxSteps) {
+    physicsAccum = 0;
   }
 
+  const simElapsed = steps * PHYS_FIXED_DT;
   let anyMoving = false;
   for (const b of balls) {
     if (b.state === 'POCKETED') continue;
@@ -329,18 +351,21 @@ function stepPhysics(frameDt) {
       const spinMag = Math.hypot(b.spinX, b.spinZ);
       if (spd > 0.012 || spinMag > 0.014) anyMoving = true;
 
-      const effVx = b.vx + b.spinX * 0.9;
-      const effVz = b.vz + b.spinZ * 0.9;
-      const effSpd = Math.hypot(effVx, effVz);
-      if (effSpd > 0.0005) {
-        tempAxis.set(effVz / effSpd, 0, -effVx / effSpd);
-        tempQuat.setFromAxisAngle(tempAxis, (effSpd * frameDt) / R);
-        b.mesh.quaternion.premultiply(tempQuat);
-      }
-      if (Math.abs(b.sideSpin) > 0.005) {
-        tempAxis.set(0, 1, 0);
-        tempQuat.setFromAxisAngle(tempAxis, b.sideSpin * frameDt * 3.8);
-        b.mesh.quaternion.premultiply(tempQuat);
+      if (simElapsed > 0) {
+        // 使用真实滚动速度 (spinX, spinZ) 驱动球体视觉滚动，滑动期叠加少量平动滚动感
+        const effVx = b.spinX;
+        const effVz = b.spinZ;
+        const effSpd = Math.hypot(effVx, effVz);
+        if (effSpd > 0.0005) {
+          tempAxis.set(effVz / effSpd, 0, -effVx / effSpd);
+          tempQuat.setFromAxisAngle(tempAxis, (effSpd * simElapsed) / R);
+          b.mesh.quaternion.premultiply(tempQuat);
+        }
+        if (Math.abs(b.sideSpin) > 0.005) {
+          tempAxis.set(0, 1, 0);
+          tempQuat.setFromAxisAngle(tempAxis, b.sideSpin * simElapsed * 3.8);
+          b.mesh.quaternion.premultiply(tempQuat);
+        }
       }
 
       b.shadow.position.set(b.x, 0.0005, b.z);
@@ -354,19 +379,94 @@ function stepPhysics(frameDt) {
 // =========================================================================
 // 9. 游戏核心状态机、WPBSA 规则裁判与智能斯诺克 AI
 // =========================================================================
+const DIFFICULTY_ORDER = ['amateur', 'pro', 'master'];
+const DIFFICULTY_PRESETS = {
+  amateur: {
+    label: '业余',
+    targetLen: 1.55,
+    cueLen: 2.60,
+    maxBounces: 2,
+    stopBaseRadius: 0.036,
+    stopDistScale: 0.010,
+    stopBounceScale: 0.008,
+    stopMinRadius: 0.036,
+    stopMaxRadius: 0.072,
+    showStopCenterDot: true,
+    zoneFillOpacity: 0.24,
+    zoneRingOpacity: 0.88,
+    stopDesc: '紧凑停止区'
+  },
+  pro: {
+    label: '职业',
+    targetLen: 0.75,
+    cueLen: 1.25,
+    maxBounces: 1,
+    stopBaseRadius: 0.082,
+    stopDistScale: 0.026,
+    stopBounceScale: 0.020,
+    stopMinRadius: 0.082,
+    stopMaxRadius: 0.175,
+    showStopCenterDot: false,
+    zoneFillOpacity: 0.18,
+    zoneRingOpacity: 0.76,
+    stopDesc: '适中停止区'
+  },
+  master: {
+    label: '大师',
+    targetLen: 0.30,
+    cueLen: 0.55,
+    maxBounces: 1,
+    stopBaseRadius: 0.165,
+    stopDistScale: 0.048,
+    stopBounceScale: 0.036,
+    stopMinRadius: 0.165,
+    stopMaxRadius: 0.30,
+    showStopCenterDot: false,
+    zoneFillOpacity: 0.13,
+    zoneRingOpacity: 0.62,
+    stopDesc: '宽范围停止区'
+  }
+};
+
+function loadHighBreak(mode) {
+  try {
+    const val = parseInt(localStorage.getItem(`snooker_high_break_${mode}`) || '0', 10);
+    return Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveHighBreak(mode, val) {
+  try {
+    localStorage.setItem(`snooker_high_break_${mode}`, String(val));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const game = {
   mode: 'solo',         // 'solo' | 'ai' | 'pvp'
-  phase: 'AIMING',      // 'PLACE_CUE' | 'AIMING' | 'STRIKING' | 'BALLS_MOVING' | 'AI_THINKING' | 'GAME_OVER'
+  difficulty: 'pro',    // 'amateur' | 'pro' | 'master'
+  phase: 'AIMING',      // 'PLACE_CUE' | 'AIMING' | 'STRIKING' | 'BALLS_MOVING' | 'AI_THINKING' | 'FOUL_DECISION' | 'GAME_OVER'
   currentPlayer: 0,     // 0 或 1
   scores: [0, 0],
   currentBreak: 0,
-  highBreak: 0,
+  highBreak: 0,         // 本局最高单杆
+  allTimeHighBreak: loadHighBreak('solo'),
   targetStage: 'RED',   // 'RED' | 'ANY_COLOR' | 'COLOR_SEQ'
   seqColorIndex: 0,     // 0..5 对应黄绿棕蓝粉黑
+  isBreakShot: true,    // 仅开球前（或单人模式）可主动点 D 区摆球
+  shotCount: 0,
+  freeBallActive: false,
+  touchingBallId: null,
+  prevShotSnapshot: null,
+  pendingFoulDecision: null,
 
   // 瞄准与出杆控制参数
   aimAngle: -Math.PI * 0.5, // -PI/2 表示从开球端直指顶库 (-Z)
-  power: 0,                 // 0..1
+  power: 0,                 // 0..1 实时蓄力力度
+  previewPower: 0.45,       // 0.1..1 走位预演参考力度（未蓄力时使用）
   spinX: 0,                 // -1 (左塞) .. +1 (右塞)
   spinY: 0,                 // -1 (低杆缩杆) .. +1 (高杆跟进)
   showAimLine: true,
@@ -377,6 +477,7 @@ const game = {
   // AI 状态
   aiTimer: 0,
   aiPlan: null,
+  aiRequestInFlight: false,
   // AI 智能指导状态
   showCoach: false,
   coachBusy: false,
@@ -389,18 +490,126 @@ function getRedsRemaining() {
   return n;
 }
 
+function getPointsRemaining() {
+  const reds = getRedsRemaining();
+  if (reds > 0) {
+    let pts = reds * 8 + 27;
+    if (game.targetStage === 'ANY_COLOR') pts += 7;
+    return pts;
+  }
+  let pts = 0;
+  for (let i = game.seqColorIndex; i < COLOR_ORDER.length; i++) {
+    const c = COLOR_ORDER[i];
+    const b = balls.find((x) => x.type === c && x.state === 'ACTIVE');
+    if (b) pts += BALL_INFO[c].value;
+  }
+  if (game.targetStage === 'ANY_COLOR') pts += 7;
+  return pts;
+}
+
 function isLegalTargetBall(ball) {
   if (!ball || ball === cueBall) return false;
+  if (game.freeBallActive) return true;
   if (game.targetStage === 'RED') return ball.type === 'red';
   if (game.targetStage === 'ANY_COLOR') return ball.type !== 'red';
   return ball.type === COLOR_ORDER[game.seqColorIndex];
 }
 
 function getTargetMeta() {
+  if (game.freeBallActive) {
+    const val = game.targetStage === 'RED' ? 1 : BALL_INFO[COLOR_ORDER[game.seqColorIndex]]?.value || 1;
+    return { text: `自由球：任选一球 (${val}分)`, color: '#38bdf8' };
+  }
   if (game.targetStage === 'RED') return { text: '目标：红球 (1分)', color: BALL_INFO.red.css };
   if (game.targetStage === 'ANY_COLOR') return { text: '目标：任一彩球 (2~7分)', color: '#facc15' };
   const c = COLOR_ORDER[game.seqColorIndex];
   return { text: `清彩：${BALL_INFO[c].name} (${BALL_INFO[c].value}分)`, color: BALL_INFO[c].css };
+}
+
+function captureTableSnapshot() {
+  return {
+    balls: balls.map((b) => ({
+      id: b.id,
+      x: b.x,
+      y: b.y,
+      z: b.z,
+      state: b.state
+    })),
+    currentPlayer: game.currentPlayer,
+    scores: [...game.scores],
+    currentBreak: game.currentBreak,
+    highBreak: game.highBreak,
+    targetStage: game.targetStage,
+    seqColorIndex: game.seqColorIndex,
+    isBreakShot: game.isBreakShot,
+    freeBallActive: game.freeBallActive,
+    aimAngle: game.aimAngle
+  };
+}
+
+function restoreTableSnapshot(snap, keepScores = false) {
+  if (!snap) return;
+  for (const sb of snap.balls) {
+    const b = balls.find((x) => x.id === sb.id);
+    if (!b) continue;
+    b.x = sb.x;
+    b.y = sb.y;
+    b.z = sb.z;
+    b.vx = b.vy = b.vz = 0;
+    b.spinX = b.spinZ = b.sideSpin = 0;
+    b.state = sb.state;
+    b.pocket = null;
+    const active = b.state === 'ACTIVE';
+    b.mesh.visible = active;
+    b.shadow.visible = active;
+    b.mesh.position.set(b.x, b.y, b.z);
+    b.shadow.position.set(b.x, 0.0005, b.z);
+  }
+  if (!keepScores) {
+    game.scores = [...snap.scores];
+    game.currentBreak = snap.currentBreak;
+    game.highBreak = snap.highBreak;
+  }
+  game.currentPlayer = snap.currentPlayer;
+  game.targetStage = snap.targetStage;
+  game.seqColorIndex = snap.seqColorIndex;
+  game.isBreakShot = snap.isBreakShot;
+  game.freeBallActive = snap.freeBallActive;
+  game.aimAngle = snap.aimAngle;
+  physicsAccum = 0;
+}
+
+function isCueSnookered() {
+  if (!cueBall || cueBall.state !== 'ACTIVE') return false;
+  const legal = balls.filter((b) => b.state === 'ACTIVE' && isLegalTargetBall(b));
+  if (legal.length === 0) return false;
+  const simBalls = balls.map((b) => ({ id: b.id, state: b.state, x: b.x, z: b.z }));
+  const R = SPEC.ballRadius;
+  for (const t of legal) {
+    const dx = t.x - cueBall.x;
+    const dz = t.z - cueBall.z;
+    const len = Math.hypot(dx, dz) || 1;
+    const px = (-dz / len) * (R * 0.92);
+    const pz = (dx / len) * (R * 0.92);
+    const leftClear = isPathClear(simBalls, cueBall.x, cueBall.z, t.x + px, t.z + pz, cueBall.id, t.id);
+    const rightClear = isPathClear(simBalls, cueBall.x, cueBall.z, t.x - px, t.z - pz, cueBall.id, t.id);
+    if (leftClear && rightClear) return false;
+  }
+  return true;
+}
+
+function detectTouchingBall() {
+  game.touchingBallId = null;
+  if (!cueBall || cueBall.state !== 'ACTIVE') return;
+  const threshold = SPEC.ballDiameter + 0.0025;
+  for (const b of balls) {
+    if (b === cueBall || b.state !== 'ACTIVE') continue;
+    if (isLegalTargetBall(b) && Math.hypot(b.x - cueBall.x, b.z - cueBall.z) <= threshold) {
+      game.touchingBallId = b.id;
+      showToast(`贴球提示：母球与${BALL_INFO[b.type].name}相贴，可向远离方向安全击球`, 'info', 2800);
+      return;
+    }
+  }
 }
 
 function updateScoreboardUI() {
@@ -409,6 +618,17 @@ function updateScoreboardUI() {
   document.getElementById('break-val').textContent = game.currentBreak;
   document.getElementById('high-break').textContent = game.highBreak;
   document.getElementById('reds-left').textContent = getRedsRemaining();
+
+  const ptsLeft = getPointsRemaining();
+  const ptsEl = document.getElementById('points-left');
+  if (ptsEl) ptsEl.textContent = ptsLeft;
+
+  const snookerBadge = document.getElementById('snooker-badge');
+  if (snookerBadge) {
+    const diff = Math.abs(game.scores[0] - game.scores[1]);
+    const needSnooker = game.mode !== 'solo' && diff > ptsLeft;
+    snookerBadge.classList.toggle('show', needSnooker);
+  }
 
   const p0El = document.getElementById('sb-p0');
   const p1El = document.getElementById('sb-p1');
@@ -426,7 +646,7 @@ function updateScoreboardUI() {
     p1Sub.textContent = '犯规累计';
   } else {
     p0Name.textContent = '玩家 1';
-    p1Name.textContent = game.mode === 'ai' ? '大师 AI' : '玩家 2';
+    p1Name.textContent = game.mode === 'ai' ? `${DIFFICULTY_PRESETS[game.difficulty].label} AI` : '玩家 2';
     p0El.classList.toggle('active', game.currentPlayer === 0);
     p1El.classList.toggle('active', game.currentPlayer === 1);
     p0Sub.textContent = game.currentPlayer === 0 ? (game.phase === 'PLACE_CUE' ? 'D区摆球' : '当前击球') : '等待中';
@@ -442,11 +662,27 @@ function updateScoreboardUI() {
   const canShoot = game.phase === 'AIMING' && isHumanTurn;
   document.getElementById('shot-controls').classList.toggle('disabled', !canShoot);
 
+  // D区摆球按钮与撤销按钮状态
+  const btnReposition = document.getElementById('btn-reposition');
+  if (btnReposition) {
+    const canReposition = game.phase === 'AIMING' && isHumanTurn && (game.mode === 'solo' || game.isBreakShot);
+    btnReposition.classList.toggle('disabled', !canReposition);
+  }
+  const btnUndo = document.getElementById('btn-undo');
+  if (btnUndo) {
+    const canUndo = game.mode === 'solo' && game.phase === 'AIMING' && !!game.prevShotSnapshot;
+    btnUndo.classList.toggle('disabled', !canUndo);
+  }
+
   // D 区摆球提示
   const placing = game.phase === 'PLACE_CUE' && isHumanTurn;
   document.getElementById('dzone-banner').classList.toggle('show', placing);
   dZoneHighlight.visible = placing;
   container.classList.toggle('placing-cue', placing);
+
+  if (typeof coach !== 'undefined' && coach) {
+    coach.syncVisibility();
+  }
 }
 
 let toastTimer = null;
@@ -466,11 +702,17 @@ function evaluateShotOutcome() {
   const pocketed = shotTracker.pocketedBalls;
   const firstHit = shotTracker.firstHitBall;
   const cueInOff = pocketed.includes(cueBall);
-  const redsLeftBefore = getRedsRemaining();
+  const wasFreeBall = game.freeBallActive;
+  const wasTouchingId = game.touchingBallId;
+  game.freeBallActive = false;
+  game.touchingBallId = null;
+
+  const isFinalBlack = getRedsRemaining() === 0 && game.targetStage === 'COLOR_SEQ' && game.seqColorIndex === 5;
 
   let isFoul = false;
+  let isMissCandidate = false;
   let foulReason = '';
-  let foulPenalty = 4;
+  let foulPenalty = isFinalBlack ? 7 : 4;
 
   // 1. 母球摔袋
   if (cueInOff) {
@@ -478,30 +720,47 @@ function evaluateShotOutcome() {
     foulReason = '母球落袋';
   }
 
-  // 2. 空杆（未撞到任何球）
+  // 2. 空杆（未撞到任何球；若开杆前为贴球状态且向远离方向击球，不判空杆）
   if (!firstHit) {
-    isFoul = true;
-    if (!foulReason) foulReason = '空杆未击中目标球';
-    if (game.targetStage === 'COLOR_SEQ') {
-      foulPenalty = Math.max(foulPenalty, BALL_INFO[COLOR_ORDER[game.seqColorIndex]].value);
+    if (!wasTouchingId) {
+      isFoul = true;
+      isMissCandidate = true;
+      if (!foulReason) foulReason = '空杆未击中目标球';
+      if (game.targetStage === 'COLOR_SEQ') {
+        foulPenalty = Math.max(foulPenalty, BALL_INFO[COLOR_ORDER[game.seqColorIndex]].value);
+      }
     }
-  } else if (!isLegalTargetBall(firstHit)) {
+  } else if (!wasFreeBall && !isLegalTargetBall(firstHit)) {
     // 3. 首先撞击了非目标球
     isFoul = true;
+    isMissCandidate = true;
     foulReason = `先撞到非目标球（${BALL_INFO[firstHit.type].name}）`;
     foulPenalty = Math.max(foulPenalty, firstHit.value);
   }
 
-  // 4. 检查落袋球是否包含非目标球或多进不同彩球
+  // 4. 检查落袋球是否包含非目标球、非指定彩球或多进不同彩球
   const nonCuePocketed = pocketed.filter((b) => b !== cueBall);
   let legalPoints = 0;
-  let pottedLegalRed = 0;
   let pottedLegalColor = 0;
+  // 彩球回合以第一颗撞到的彩球作为指定球
+  const nominatedColorType = (game.targetStage === 'ANY_COLOR' && firstHit && firstHit.type !== 'red')
+    ? firstHit.type
+    : null;
 
   for (const b of nonCuePocketed) {
-    if (game.targetStage === 'RED') {
+    if (wasFreeBall) {
+      if (firstHit && b === firstHit) {
+        const fbVal = game.targetStage === 'RED' ? 1 : (BALL_INFO[COLOR_ORDER[game.seqColorIndex]]?.value || 1);
+        legalPoints += fbVal;
+      } else if (game.targetStage === 'RED' && b.type === 'red') {
+        legalPoints += 1;
+      } else {
+        isFoul = true;
+        foulReason = foulReason || `自由球误进${BALL_INFO[b.type].name}`;
+        foulPenalty = Math.max(foulPenalty, b.value);
+      }
+    } else if (game.targetStage === 'RED') {
       if (b.type === 'red') {
-        pottedLegalRed++;
         legalPoints += 1;
       } else {
         isFoul = true;
@@ -510,13 +769,19 @@ function evaluateShotOutcome() {
       }
     } else if (game.targetStage === 'ANY_COLOR') {
       if (b.type !== 'red') {
-        pottedLegalColor++;
-        if (pottedLegalColor > 1) {
+        if (nominatedColorType && b.type !== nominatedColorType) {
           isFoul = true;
-          foulReason = foulReason || '同时打进多颗彩球';
-          foulPenalty = Math.max(foulPenalty, b.value);
+          foulReason = foulReason || `误进非指定彩球（${BALL_INFO[b.type].name}）`;
+          foulPenalty = Math.max(foulPenalty, b.value, BALL_INFO[nominatedColorType].value);
         } else {
-          legalPoints += b.value;
+          pottedLegalColor++;
+          if (pottedLegalColor > 1) {
+            isFoul = true;
+            foulReason = foulReason || '同时打进多颗彩球';
+            foulPenalty = Math.max(foulPenalty, b.value);
+          } else {
+            legalPoints += b.value;
+          }
         }
       } else {
         isFoul = true;
@@ -537,26 +802,32 @@ function evaluateShotOutcome() {
   }
 
   // 重新置点规则：
-  // - 只要犯规，或者还在红球/红彩交替阶段，所有落袋的彩球全部重新置点！
-  // - 只有在清彩阶段合法打进当前顺序彩球时，该彩球才留在袋中。
+  // - 只要犯规、自由球打进彩球、或还在红球/红彩交替阶段，所有落袋的彩球全部重新置点！
+  // - 只有在非自由球清彩阶段合法打进当前顺序彩球时，该彩球才留在袋中。
   for (const b of nonCuePocketed) {
     if (b.type === 'red') continue; // 红球进袋永不复位
-    const keepInPocket = !isFoul && game.targetStage === 'COLOR_SEQ' && b.type === COLOR_ORDER[game.seqColorIndex];
+    const keepInPocket = !isFoul && !wasFreeBall && game.targetStage === 'COLOR_SEQ' && b.type === COLOR_ORDER[game.seqColorIndex];
     if (!keepInPocket) {
       respotColorBall(b);
     }
   }
 
-  // 更新下一杆目标阶段与比分
   const redsNow = getRedsRemaining();
 
   if (isFoul) {
     audio.playFoul();
-    const opponent = 1 - game.currentPlayer;
+    const fouler = game.currentPlayer;
+    const opponent = 1 - fouler;
     game.scores[opponent] += foulPenalty;
     game.currentBreak = 0;
 
     showToast(`犯规：${foulReason} · 罚 ${foulPenalty} 分！`, 'foul', 3200);
+
+    // WPBSA 规则：最后一颗黑球犯规，立即结束本局（若平分则触发争黑球）
+    if (isFinalBlack && game.mode !== 'solo') {
+      finishFrame();
+      return;
+    }
 
     // 换手（单人练习模式不换手，罚分记在右侧栏）
     if (game.mode !== 'solo') {
@@ -571,21 +842,69 @@ function evaluateShotOutcome() {
       advanceColorSeqToNextActive();
     }
 
-    if (cueInOff) {
-      enterPlaceCueInDZone();
+    if (game.mode === 'solo') {
+      if (cueInOff) {
+        enterPlaceCueInDZone();
+        return;
+      }
+      prepareNextTurn();
       return;
+    }
+
+    // 比赛模式（人机/双人）：支持让对手继续打、自由球、Miss 复位重打
+    const incomingIsHuman = game.mode === 'pvp' || opponent === 0;
+    const snookered = !cueInOff && isCueSnookered();
+    const needSnookers = Math.abs(game.scores[0] - game.scores[1]) > getPointsRemaining();
+    const allowMiss = isMissCandidate && !needSnookers && !!game.prevShotSnapshot;
+
+    if (incomingIsHuman) {
+      openFoulDecisionModal({
+        fouler,
+        opponent,
+        foulReason,
+        foulPenalty,
+        cueInOff,
+        snookered,
+        allowMiss
+      });
+      return;
+    } else {
+      // 轮到 AI 决策：若被做斯诺克且不能摆球，大概率让人类重打或使用自由球
+      if (snookered && Math.random() < 0.65) {
+        game.currentPlayer = fouler;
+        showToast('AI 选择让你继续击球！', 'info', 2600);
+        prepareNextTurn();
+        return;
+      }
+      if (cueInOff) {
+        enterPlaceCueInDZone();
+        return;
+      }
     }
   } else if (legalPoints > 0) {
     // 合法进球得分！继续击球
     game.scores[game.currentPlayer] += legalPoints;
     game.currentBreak += legalPoints;
-    if (game.currentBreak > game.highBreak) game.highBreak = game.currentBreak;
+    if (game.currentBreak > game.highBreak) {
+      game.highBreak = game.currentBreak;
+      if (game.highBreak > game.allTimeHighBreak) {
+        game.allTimeHighBreak = game.highBreak;
+        saveHighBreak(game.mode, game.allTimeHighBreak);
+      }
+    }
 
-    const who = game.mode === 'solo' ? '' : (game.currentPlayer === 0 ? '玩家 1 ' : (game.mode === 'ai' ? '大师 AI ' : '玩家 2 '));
+    const who = game.mode === 'solo' ? '' : (game.currentPlayer === 0 ? '玩家 1 ' : (game.mode === 'ai' ? 'AI ' : '玩家 2 '));
     const breakMsg = game.currentBreak >= 15 ? ` · 单杆 ${game.currentBreak} 分！` : '';
     showToast(`${who}漂亮进球 +${legalPoints} 分${breakMsg}`, 'good', 2400);
 
-    if (game.targetStage === 'RED') {
+    if (wasFreeBall) {
+      if (game.targetStage === 'RED') {
+        game.targetStage = 'ANY_COLOR';
+      } else {
+        game.targetStage = 'COLOR_SEQ';
+        advanceColorSeqToNextActive();
+      }
+    } else if (game.targetStage === 'RED') {
       game.targetStage = 'ANY_COLOR';
     } else if (game.targetStage === 'ANY_COLOR') {
       if (redsNow > 0) {
@@ -607,7 +926,7 @@ function evaluateShotOutcome() {
     game.currentBreak = 0;
     if (game.mode !== 'solo') {
       game.currentPlayer = 1 - game.currentPlayer;
-      const nextName = game.currentPlayer === 0 ? '玩家 1' : (game.mode === 'ai' ? '大师 AI' : '玩家 2');
+      const nextName = game.currentPlayer === 0 ? '玩家 1' : (game.mode === 'ai' ? 'AI' : '玩家 2');
       showToast(`安全过渡 · 轮到 ${nextName} 击球`, 'info', 2000);
     }
     if (redsNow > 0) {
@@ -631,6 +950,20 @@ function evaluateShotOutcome() {
   prepareNextTurn();
 }
 
+function openFoulDecisionModal(info) {
+  game.phase = 'FOUL_DECISION';
+  game.pendingFoulDecision = info;
+  updateScoreboardUI();
+
+  const whoLabel = info.opponent === 0 ? '玩家 1' : '玩家 2';
+  document.getElementById('foul-modal-title').textContent = `⚖️ 对手犯规（罚 ${info.foulPenalty} 分）`;
+  document.getElementById('foul-modal-desc').textContent =
+    `${info.foulReason}。请 ${whoLabel} 选择下一杆处理方式：`;
+  document.getElementById('btn-foul-freeball').style.display = info.snookered ? 'inline-flex' : 'none';
+  document.getElementById('btn-foul-miss').style.display = info.allowMiss ? 'inline-flex' : 'none';
+  document.getElementById('foul-modal').classList.add('open');
+}
+
 function advanceColorSeqToNextActive() {
   while (game.seqColorIndex < COLOR_ORDER.length) {
     const c = COLOR_ORDER[game.seqColorIndex];
@@ -641,13 +974,15 @@ function advanceColorSeqToNextActive() {
 }
 
 function finishFrame() {
-  // 平分时触发经典“争黑球”！
+  // 平分时触发经典“争黑球”，并通过抛硬币随机决定谁先开球！
   if (game.mode !== 'solo' && game.scores[0] === game.scores[1]) {
     const black = balls.find((b) => b.type === 'black');
     respotColorBall(black);
     game.targetStage = 'COLOR_SEQ';
     game.seqColorIndex = 5;
-    showToast('双方平分！触发经典争黑球决胜局！', 'good', 3500);
+    game.currentPlayer = Math.random() < 0.5 ? 0 : 1;
+    const starter = game.currentPlayer === 0 ? '玩家 1' : (game.mode === 'ai' ? 'AI' : '玩家 2');
+    showToast(`双方平分！触发争黑球决胜局 · 抛硬币由 ${starter} 先手！`, 'good', 3800);
     enterPlaceCueInDZone();
     return;
   }
@@ -658,11 +993,11 @@ function finishFrame() {
   const goDesc = document.getElementById('go-desc');
   if (game.mode === 'solo') {
     goTitle.textContent = '🏆 完美清台！';
-    goDesc.textContent = `总得分 ${game.scores[0]} 分 · 最高单杆 ${game.highBreak} 分 · 罚分 ${game.scores[1]} 分`;
+    goDesc.textContent = `总得分 ${game.scores[0]} 分 · 本局最高单杆 ${game.highBreak} 分（历史最高 ${game.allTimeHighBreak}）· 罚分 ${game.scores[1]} 分`;
   } else {
     const winner = game.scores[0] > game.scores[1]
       ? '玩家 1 获胜！'
-      : (game.mode === 'ai' ? '大师 AI 获胜！' : '玩家 2 获胜！');
+      : (game.mode === 'ai' ? `${DIFFICULTY_PRESETS[game.difficulty].label} AI 获胜！` : '玩家 2 获胜！');
     goTitle.textContent = `🏆 ${winner}`;
     goDesc.textContent = `最终比分 ${game.scores[0]} : ${game.scores[1]} · 本局最高单杆 ${game.highBreak} 分`;
   }
@@ -703,6 +1038,7 @@ function enterPlaceCueInDZone() {
     game.phase = 'AI_THINKING';
     game.aiTimer = 0.9;
     game.aiPlan = null;
+    game.aiRequestInFlight = false;
     updateScoreboardUI();
     return;
   }
@@ -719,12 +1055,14 @@ function prepareNextTurn() {
     game.phase = 'AI_THINKING';
     game.aiTimer = 0.85;
     game.aiPlan = null;
+    game.aiRequestInFlight = false;
     updateScoreboardUI();
     return;
   }
 
   game.phase = 'AIMING';
   game.selectedTargetBallId = null;
+  detectTouchingBall();
   // 智能把球杆默认朝向一颗较佳的合法目标球，减少玩家大幅转视角麻烦
   autoPointToBestTarget();
   if (activeCamMode === 'aim' || autoReturnToAim) {
@@ -756,6 +1094,8 @@ function autoPointToBestTarget() {
 // 执行正式出杆动作（击打前先切至球杆方向全桌转播视角，相机到位后再丝滑出杆）
 function executeStrike(power) {
   if (power < 0.03) return;
+  // 记录出杆前局面快照，用于单人撤销与比赛 Miss 复位
+  game.prevShotSnapshot = captureTableSnapshot();
   coach.clearVisuals();
   game.selectedTargetBallId = null;
   if (activeCamMode === 'aim') {
@@ -775,6 +1115,9 @@ function executeStrike(power) {
 }
 
 function applyCueImpulse(power) {
+  game.isBreakShot = false;
+  game.shotCount++;
+  physicsAccum = 0;
   const vel = computeCueVelocity(game.aimAngle, power, game.spinX, game.spinY);
   cueBall.vx = vel.vx;
   cueBall.vz = vel.vz;
@@ -879,8 +1222,8 @@ function updateCamModeUI() {
   const hintEl = document.querySelector('.hint-line');
   if (hintEl) {
     hintEl.textContent = activeCamMode === 'aim'
-      ? '瞄准视角：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰高低）· Alt+↑↓←→调击球点 · 空格/拉杆出杆'
-      : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面或球快速瞄准 · 按 0 返回瞄准视角';
+      ? '瞄准视角(1)：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰）· Alt+方向键调击球点 · W/S或↑/↓调预演力度 · 空格/拉杆出杆'
+      : '自由视角：左键360°环视 · 滚轮缩放 · 点击台面或球快速瞄准 · 按 1 或 R 返回瞄准视角';
   }
 }
 
@@ -1166,8 +1509,10 @@ let draggingSpin = false;
 function updateSpinUI() {
   spinDot.style.left = `${50 + game.spinX * 38}%`;
   spinDot.style.top = `${50 - game.spinY * 38}%`;
-  const vLabel = game.spinY > 0.2 ? '高杆' : (game.spinY < -0.2 ? '低杆' : '中杆');
-  const hLabel = game.spinX > 0.2 ? '右塞' : (game.spinX < -0.2 ? '左塞' : '无塞');
+  const vPct = Math.round(Math.abs(game.spinY) * 100);
+  const hPct = Math.round(Math.abs(game.spinX) * 100);
+  const vLabel = game.spinY > 0.03 ? `高杆 ${vPct}%` : (game.spinY < -0.03 ? `低杆 ${vPct}%` : '中杆');
+  const hLabel = game.spinX > 0.03 ? `右塞 ${hPct}%` : (game.spinX < -0.03 ? `左塞 ${hPct}%` : '无塞');
   spinReadout.textContent = `${vLabel} · ${hLabel}`;
 }
 
@@ -1215,19 +1560,58 @@ spinPad.addEventListener('pointerup', () => { draggingSpin = false; });
 document.getElementById('spin-reset').addEventListener('click', resetSpin);
 
 // 右侧立式拉杆蓄力槽交互（鼠标按住向下拉蓄力，松手瞬间出杆！）
+const powerCard = document.getElementById('power-card');
 const powerTrack = document.getElementById('power-track');
 const powerFill = document.getElementById('power-fill');
 const powerHandle = document.getElementById('power-handle');
 const powerPct = document.getElementById('power-pct');
+const powerPreviewMark = document.getElementById('power-preview-mark');
+const previewPowerVal = document.getElementById('preview-power-val');
 let draggingPower = false;
 let powerStartY = 0;
+
+function updatePreviewPowerUI() {
+  const pct = Math.round(game.previewPower * 100);
+  if (powerPreviewMark) {
+    powerPreviewMark.style.top = `${4 + game.previewPower * (168 - 30) + 11}px`;
+  }
+  if (previewPowerVal) {
+    previewPowerVal.textContent = game.power >= 0.04
+      ? `实时${Math.round(game.power * 100)}%`
+      : `预演${pct}%`;
+  }
+}
+
+function adjustPreviewPower(delta) {
+  game.previewPower = THREE.MathUtils.clamp(Math.round((game.previewPower + delta) * 100) / 100, 0.1, 1.0);
+  updatePreviewPowerUI();
+}
 
 function updatePowerUI(p) {
   const pct = Math.round(p * 100);
   powerFill.style.height = `${pct}%`;
   powerHandle.style.top = `${4 + p * (168 - 30)}px`;
   powerPct.textContent = `${pct}%`;
+  updatePreviewPowerUI();
 }
+
+document.getElementById('btn-preview-minus').addEventListener('click', (e) => {
+  e.stopPropagation();
+  adjustPreviewPower(-0.05);
+});
+document.getElementById('btn-preview-plus').addEventListener('click', (e) => {
+  e.stopPropagation();
+  adjustPreviewPower(0.05);
+});
+if (powerCard) {
+  powerCard.addEventListener('wheel', (e) => {
+    if (game.phase !== 'AIMING') return;
+    e.preventDefault();
+    e.stopPropagation();
+    adjustPreviewPower(e.deltaY < 0 ? 0.05 : -0.05);
+  }, { passive: false });
+}
+updatePreviewPowerUI();
 
 powerTrack.addEventListener('pointerdown', (e) => {
   if (game.phase !== 'AIMING') return;
@@ -1259,11 +1643,18 @@ powerTrack.addEventListener('pointerup', () => {
   }
 });
 
-// 键盘控制（A/D 瞄准、Shift 毫米级超精细瞄准、按住 Space 蓄力松手出杆、0~6 切换机位）
+// 键盘控制（A/D 瞄准、Shift 毫米级超精细瞄准、按住 Space 蓄力松手出杆、1~6 切换机位）
 const keysDown = new Set();
 const keyPressTime = new Map();
 let spaceCharging = false;
 let spaceChargeDir = 1;
+let spacePauseTimer = 0; // 空格蓄力到底后短暂停顿，再向回摆动
+
+// 点击任意按钮后自动释放键盘焦点，防止按空格蓄力时误触发上一个点击的按钮
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (btn) btn.blur();
+});
 
 // 同步瞄准相机水平角到精确的 game.aimAngle（保持当前俯仰角与缩放距离不变，零阻尼误差）
 function syncAimCameraToAngle() {
@@ -1296,8 +1687,27 @@ function adjustAimElevation(deltaPolar) {
   );
 }
 
+function isBlockingModalOpen() {
+  return document.getElementById('start-modal').classList.contains('open')
+    || document.getElementById('confirm-modal').classList.contains('open')
+    || document.getElementById('foul-modal').classList.contains('open');
+}
+
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.code === 'Escape') {
+    if (spaceCharging) {
+      spaceCharging = false;
+      spacePauseTimer = 0;
+      game.power = 0;
+      updatePowerUI(0);
+    }
+    document.getElementById('help-modal').classList.remove('open');
+    document.getElementById('confirm-modal').classList.remove('open');
+    return;
+  }
+  if (isBlockingModalOpen()) return;
+
   if (!keysDown.has(e.code)) {
     keyPressTime.set(e.code, performance.now());
   }
@@ -1331,6 +1741,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // W/S 或未按 Shift/Alt 时的 ↑/↓：调整走位预演参考力度（±5%）
+  if (isAimTurn && !isShift && !isAlt && (e.code === 'KeyW' || e.code === 'KeyS' || e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+    e.preventDefault();
+    const step = (e.code === 'KeyW' || e.code === 'ArrowUp') ? 0.05 : -0.05;
+    adjustPreviewPower(step);
+    return;
+  }
+
   const isLeftKey = e.code === 'KeyA' || (!isAlt && e.code === 'ArrowLeft');
   const isRightKey = e.code === 'KeyD' || (!isAlt && e.code === 'ArrowRight');
 
@@ -1345,25 +1763,20 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
-  if (e.code === 'Space' && !e.repeat) {
-    if (isAimTurn) {
-      e.preventDefault();
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!e.repeat && isAimTurn) {
       audio.ensure();
       spaceCharging = true;
       spaceChargeDir = 1;
+      spacePauseTimer = 0;
       game.power = 0.05;
+      updatePowerUI(game.power);
     }
-  } else if (e.code === 'Escape') {
-    if (spaceCharging) {
-      spaceCharging = false;
-      game.power = 0;
-      updatePowerUI(0);
-    }
-    document.getElementById('help-modal').classList.remove('open');
-  } else if (e.key === '0') flyToPreset('aim');
-  else if (e.key === '1') flyToPreset('classic');
-  else if (e.key === '2') flyToPreset('tv');
-  else if (e.key === '3') flyToPreset('top');
+  } else if (e.key === '1') flyToPreset('aim');
+  else if (e.key === '2') flyToPreset('classic');
+  else if (e.key === '3') flyToPreset('tv');
+  else if (e.key === '4') flyToPreset('top');
   else if (e.key === '5') flyToPreset('corner');
   else if (e.key === '6') flyToPreset('middle');
   else if (e.key === 'r' || e.key === 'R') flyToPreset('aim');
@@ -1377,6 +1790,7 @@ window.addEventListener('keyup', (e) => {
   keyPressTime.delete(e.code);
   if (e.code === 'Space' && spaceCharging) {
     spaceCharging = false;
+    spacePauseTimer = 0;
     if (game.phase === 'AIMING' && game.power >= 0.04) {
       executeStrike(game.power);
     } else {
@@ -1390,6 +1804,7 @@ window.addEventListener('blur', () => {
   keysDown.clear();
   keyPressTime.clear();
   spaceCharging = false;
+  spacePauseTimer = 0;
 });
 
 // 按钮事件绑定
@@ -1397,28 +1812,157 @@ document.querySelectorAll('[data-cam]').forEach((btn) => {
   btn.addEventListener('click', () => flyToPreset(btn.dataset.cam));
 });
 
+function applyDifficultyUI() {
+  const preset = DIFFICULTY_PRESETS[game.difficulty] || DIFFICULTY_PRESETS.pro;
+  const btn = document.getElementById('btn-difficulty');
+  if (btn) btn.textContent = `🎯 ${preset.label}`;
+  document.querySelectorAll('[data-start-diff]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.startDiff === game.difficulty);
+  });
+  updateScoreboardUI();
+}
+
+document.getElementById('btn-difficulty').addEventListener('click', () => {
+  const idx = DIFFICULTY_ORDER.indexOf(game.difficulty);
+  game.difficulty = DIFFICULTY_ORDER[(idx + 1) % DIFFICULTY_ORDER.length];
+  applyDifficultyUI();
+  const preset = DIFFICULTY_PRESETS[game.difficulty];
+  showToast(`已切换难度：${preset.label}（${preset.stopDesc} · 箭头线 ${Math.round(preset.targetLen * 100)}cm）`, 'info', 2200);
+});
+
+let pendingModeSwitch = null;
+const confirmModal = document.getElementById('confirm-modal');
+
+function switchModeConfirmed(m) {
+  game.mode = m;
+  game.allTimeHighBreak = loadHighBreak(m);
+  document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
+  document.querySelectorAll('[data-start-mode]').forEach((b) => b.classList.toggle('active', b.dataset.startMode === m));
+  startNewFrame();
+}
+
 document.querySelectorAll('[data-mode]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const m = btn.dataset.mode;
     if (m === game.mode) return;
-    game.mode = m;
-    document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
-    startNewFrame();
+    if (game.shotCount > 0 && game.phase !== 'GAME_OVER') {
+      pendingModeSwitch = m;
+      confirmModal.classList.add('open');
+      return;
+    }
+    switchModeConfirmed(m);
   });
+});
+
+document.getElementById('btn-confirm-cancel').addEventListener('click', () => {
+  pendingModeSwitch = null;
+  confirmModal.classList.remove('open');
+});
+document.getElementById('btn-confirm-ok').addEventListener('click', () => {
+  const m = pendingModeSwitch;
+  pendingModeSwitch = null;
+  confirmModal.classList.remove('open');
+  if (m) switchModeConfirmed(m);
+});
+
+// 开局菜单事件绑定
+const startModal = document.getElementById('start-modal');
+document.querySelectorAll('[data-start-mode]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const m = btn.dataset.startMode;
+    game.mode = m;
+    game.allTimeHighBreak = loadHighBreak(m);
+    document.querySelectorAll('[data-start-mode]').forEach((b) => b.classList.toggle('active', b.dataset.startMode === m));
+    document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
+  });
+});
+document.querySelectorAll('[data-start-diff]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    game.difficulty = btn.dataset.startDiff;
+    applyDifficultyUI();
+  });
+});
+document.getElementById('btn-start-play').addEventListener('click', () => {
+  startModal.classList.remove('open');
+  audio.ensure();
+  startNewFrame();
+});
+
+// 对手犯规后决策弹窗事件绑定
+const foulModal = document.getElementById('foul-modal');
+function closeFoulModal() {
+  foulModal.classList.remove('open');
+  const info = game.pendingFoulDecision;
+  game.pendingFoulDecision = null;
+  return info;
+}
+
+document.getElementById('btn-foul-play').addEventListener('click', () => {
+  const info = closeFoulModal();
+  if (!info) return;
+  game.currentPlayer = info.opponent;
+  if (info.cueInOff) {
+    enterPlaceCueInDZone();
+  } else {
+    prepareNextTurn();
+  }
+});
+
+document.getElementById('btn-foul-freeball').addEventListener('click', () => {
+  const info = closeFoulModal();
+  if (!info) return;
+  game.currentPlayer = info.opponent;
+  game.freeBallActive = true;
+  showToast('已声明自由球：可任选一颗球作为当前目标球击打！', 'good', 2800);
+  prepareNextTurn();
+});
+
+document.getElementById('btn-foul-putback').addEventListener('click', () => {
+  const info = closeFoulModal();
+  if (!info) return;
+  game.currentPlayer = info.fouler;
+  showToast('已选择让对手继续击球！', 'info', 2400);
+  if (info.cueInOff) {
+    enterPlaceCueInDZone();
+  } else {
+    prepareNextTurn();
+  }
+});
+
+document.getElementById('btn-foul-miss').addEventListener('click', () => {
+  const info = closeFoulModal();
+  if (!info || !game.prevShotSnapshot) return;
+  // 保留犯规罚分，恢复击球前全部球位，由犯规方原位重打
+  restoreTableSnapshot(game.prevShotSnapshot, true);
+  game.currentPlayer = info.fouler;
+  showToast('已判 Miss · 球位已复原，由对手原位重打！', 'foul', 2800);
+  prepareNextTurn();
 });
 
 function startNewFrame() {
   document.getElementById('gameover-modal').classList.remove('open');
+  document.getElementById('foul-modal').classList.remove('open');
+  document.getElementById('confirm-modal').classList.remove('open');
   resetAllBalls();
   game.currentPlayer = 0;
   game.scores = [0, 0];
   game.currentBreak = 0;
+  game.highBreak = 0;
   game.targetStage = 'RED';
   game.seqColorIndex = 0;
+  game.isBreakShot = true;
+  game.shotCount = 0;
+  game.freeBallActive = false;
+  game.touchingBallId = null;
+  game.prevShotSnapshot = null;
+  game.pendingFoulDecision = null;
+  game.aiPlan = null;
+  game.aiRequestInFlight = false;
   game.power = 0;
   game.selectedTargetBallId = null;
   game.strikeAnim.active = false;
   game.strikeAnim.waitForCam = false;
+  physicsAccum = 0;
   resetSpin();
   updatePowerUI(0);
 
@@ -1430,18 +1974,38 @@ function startNewFrame() {
   game.aimAngle = Math.atan2(-1.12 - cueBall.z, 0.11 - cueBall.x);
   snapCameraBehindCue(true);
   updateCamModeUI();
-  updateScoreboardUI();
+  applyDifficultyUI();
   coach.requestPlan();
   const modeName = game.mode === 'solo' ? '单人 147 练习' : (game.mode === 'ai' ? '人机大师赛' : '双人对战');
-  showToast(`${modeName}开局！拖动视角瞄准，右侧拉杆或按住空格击球`, 'info', 3000);
+  if (!startModal.classList.contains('open')) {
+    showToast(`${modeName}开局！拖动视角瞄准，右侧拉杆或按住空格击球`, 'info', 3000);
+  }
 }
 
 document.getElementById('btn-restart').addEventListener('click', startNewFrame);
 document.getElementById('btn-go-restart').addEventListener('click', startNewFrame);
 
+document.getElementById('btn-undo').addEventListener('click', () => {
+  if (game.mode !== 'solo' || game.phase !== 'AIMING' || !game.prevShotSnapshot) {
+    showToast('仅单人练习模式在出杆后可撤销重打', 'info', 2000);
+    return;
+  }
+  restoreTableSnapshot(game.prevShotSnapshot, false);
+  game.prevShotSnapshot = null;
+  game.phase = 'AIMING';
+  activeCamMode = 'aim';
+  autoReturnToAim = false;
+  snapCameraBehindCue(true);
+  updateCamModeUI();
+  updateScoreboardUI();
+  coach.requestPlan();
+  showToast('已撤销上一杆，请重新击球', 'info', 2000);
+});
+
 document.getElementById('btn-reposition').addEventListener('click', () => {
   if (game.phase !== 'AIMING') return;
-  if (game.mode !== 'solo' && game.scores[0] + game.scores[1] > 0) {
+  if (game.mode === 'ai' && game.currentPlayer === 1) return;
+  if (game.mode !== 'solo' && !game.isBreakShot) {
     showToast('比赛进行中仅开球前或母球落袋后可 D 区摆球', 'info', 2200);
     return;
   }
@@ -1494,10 +2058,12 @@ document.getElementById('btn-help').addEventListener('click', () => helpModal.cl
 document.getElementById('btn-close-help').addEventListener('click', () => helpModal.classList.remove('open'));
 helpModal.addEventListener('click', (e) => { if (e.target === helpModal) helpModal.classList.remove('open'); });
 
+const specPanel = document.getElementById('spec-panel');
 const specBody = document.getElementById('spec-body');
 const specToggleText = document.getElementById('spec-toggle-text');
 document.getElementById('spec-toggle').addEventListener('click', () => {
   const collapsed = specBody.classList.toggle('collapsed');
+  if (specPanel) specPanel.classList.toggle('expanded', !collapsed);
   specToggleText.textContent = collapsed ? '展开' : '收起';
 });
 
@@ -1518,15 +2084,66 @@ const coach = createCoachController({
     game.aimAngle = plan.angle;
     game.spinX = plan.spinX;
     game.spinY = plan.spinY;
+    game.previewPower = THREE.MathUtils.clamp(Math.round(plan.power * 20) / 20, 0.1, 1.0);
     updateSpinUI();
+    updatePreviewPowerUI();
     syncAimCameraToAngle();
   },
   showToast
 });
 
 // =========================================================================
-// 13. 更新 3D 球杆与瞄准预测辅助线渲染
+// 13. 更新 3D 球杆与瞄准预测辅助线渲染（按击球点与力度实时 240Hz 物理推演）
 // =========================================================================
+const aimPreviewCache = {
+  key: '',
+  result: null,
+  lastComputeTime: 0
+};
+
+function computeBallsHash() {
+  let h = 0;
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i];
+    if (b.state !== 'ACTIVE') continue;
+    h = (h + Math.round(b.x * 1000) * 31 + Math.round(b.z * 1000) * 131 + i * 17) | 0;
+  }
+  return h;
+}
+
+function getCachedAimPreview(effPower) {
+  const key = [
+    Math.round(game.aimAngle * 5000),
+    Math.round(effPower * 200),
+    Math.round(game.spinX * 100),
+    Math.round(game.spinY * 100),
+    computeBallsHash()
+  ].join('|');
+
+  if (key === aimPreviewCache.key && aimPreviewCache.result) {
+    return aimPreviewCache.result;
+  }
+
+  const now = performance.now();
+  // 快速拖转或快速拉杆时节流至 ~40Hz，确保 60fps 流畅渲染
+  if (aimPreviewCache.result && now - aimPreviewCache.lastComputeTime < 24) {
+    return aimPreviewCache.result;
+  }
+
+  const snapshot = balls.map((b) => ({
+    id: b.id,
+    type: b.type,
+    value: b.value,
+    state: b.state,
+    x: b.x,
+    z: b.z
+  }));
+  aimPreviewCache.result = simulateAimPreview(snapshot, game.aimAngle, effPower, game.spinX, game.spinY);
+  aimPreviewCache.key = key;
+  aimPreviewCache.lastComputeTime = now;
+  return aimPreviewCache.result;
+}
+
 function updateCueAndAimVisuals(dt) {
   const showCue = (game.phase === 'AIMING' || game.phase === 'STRIKING' || game.phase === 'AI_THINKING')
     && cueBall && cueBall.state === 'ACTIVE';
@@ -1536,6 +2153,7 @@ function updateCueAndAimVisuals(dt) {
 
   if (!showCue) {
     selectedTargetRing.visible = false;
+    cueStopZone.group.visible = false;
     return;
   }
 
@@ -1616,9 +2234,17 @@ function updateCueAndAimVisuals(dt) {
   }
   selectedTargetRing.visible = showSelectedRing;
 
-  // 更新瞄准预测线与幽灵球
+  // 更新瞄准预测线、与球等宽动态走位箭头带与随难度缩放的母球停止区域
   if (aimAssistGroup.visible) {
-    const hit = traceAimRay(balls, cueBall, cueBall.x, cueBall.z, dx, dz);
+    const diffPreset = DIFFICULTY_PRESETS[game.difficulty] || DIFFICULTY_PRESETS.pro;
+    const effPower = game.power >= 0.04 ? game.power : game.previewPower;
+    const preview = getCachedAimPreview(effPower);
+
+    // 考虑加塞偏杆 (squirt) 后的实际出杆方向，确保主瞄准线与 240Hz 物理推演一致
+    const squirt = -game.spinX * 0.0045 * Math.min(1, effPower + 0.25);
+    const effDx = Math.cos(game.aimAngle + squirt);
+    const effDz = Math.sin(game.aimAngle + squirt);
+    const hit = traceAimRay(balls, cueBall, cueBall.x, cueBall.z, effDx, effDz);
     const lineY = SPEC.ballRadius;
 
     aimMainLineGeo.setFromPoints([
@@ -1632,40 +2258,123 @@ function updateCueAndAimVisuals(dt) {
 
     if (hit.hitBall) {
       const legal = isLegalTargetBall(hit.hitBall);
-      ghostRing.material.color.setHex(legal ? 0x4ade80 : 0xf87171);
+      const targetColor = legal ? 0x4ade80 : 0xf87171;
+      ghostRing.material.color.setHex(targetColor);
 
-      // 目标球前进方向预测线（支持碰库截断与吃库反弹预览）
-      const nx = hit.hitBall.x - hit.gx;
-      const nz = hit.hitBall.z - hit.gz;
-      const nLen = Math.hypot(nx, nz) || 1;
-      const tux = nx / nLen, tuz = nz / nLen;
-      const previewLen = 0.42;
+      // 目标球走位预测：优先使用 240Hz 物理推演路径驱动球宽 (52.5mm) 箭头带 + 中心线；力度不足未碰球时退回几何切线
+      let targetPts = null;
+      if (preview && preview.firstHitId === hit.hitBall.id && preview.targetPath.length >= 2) {
+        targetPts = truncatePreviewPath(preview.targetPath, diffPreset.targetLen, 0.0034);
+      }
+      if (!targetPts || targetPts.length < 2) {
+        const nx = hit.hitBall.x - hit.gx;
+        const nz = hit.hitBall.z - hit.gz;
+        const nLen = Math.hypot(nx, nz) || 1;
+        const tux = nx / nLen;
+        const tuz = nz / nLen;
+        targetPts = tracePreviewPath(
+          balls,
+          [cueBall.id, hit.hitBall.id],
+          hit.hitBall.x,
+          hit.hitBall.z,
+          tux,
+          tuz,
+          diffPreset.targetLen,
+          0.0034,
+          diffPreset.maxBounces,
+          false
+        );
+      }
 
-      targetDirLine.material.color.setHex(legal ? 0x4ade80 : 0xf87171);
-      targetDirLineGeo.setFromPoints(
-        traceCushionPreviewPath(hit.hitBall.x, hit.hitBall.z, tux, tuz, previewLen, lineY, 1)
-      );
+      targetDirLine.material.color.setHex(targetColor);
+      targetDirLineGeo.setFromPoints(targetPts.map((p) => new THREE.Vector3(p.x, lineY, p.z)));
       targetDirLine.visible = true;
 
-      // 母球撞击后 90° 分离角（切线方向）预测线（贴库时同样做吃库反弹预览）
-      const dot = dx * tux + dz * tuz;
-      let cx = dx - dot * tux;
-      let cz = dz - dot * tuz;
-      const cLen = Math.hypot(cx, cz);
-      if (cLen > 0.04) {
-        cx /= cLen; cz /= cLen;
-        cueDeflectLineGeo.setFromPoints(
-          traceCushionPreviewPath(hit.gx, hit.gz, cx, cz, 0.24, lineY, 1)
-        );
-        cueDeflectLine.visible = true;
+      targetArrowMesh.material.color.setHex(targetColor);
+      updateArrowRibbonGeometry(targetArrowGeo, targetPts, SPEC.ballDiameter);
+      targetArrowMesh.visible = true;
+
+      // 母球碰球后动态走位：依据高低杆、左右塞与当前力度实时计算弯曲走位线与 52.5mm 球宽箭头带
+      const cueColor = preview && preview.cuePocketed ? 0xf87171 : 0x60a5fa;
+      if (preview && preview.firstHitId === hit.hitBall.id && preview.cuePathAfter.length >= 2) {
+        const cuePts = truncatePreviewPath(preview.cuePathAfter, diffPreset.cueLen, 0.0028);
+        if (cuePts.length >= 2) {
+          cueDeflectLine.material.color.setHex(cueColor);
+          cueDeflectLineGeo.setFromPoints(cuePts.map((p) => new THREE.Vector3(p.x, lineY * 0.82, p.z)));
+          cueDeflectLine.visible = true;
+
+          cueDeflectArrowMesh.material.color.setHex(cueColor);
+          updateArrowRibbonGeometry(cueDeflectArrowGeo, cuePts, SPEC.ballDiameter);
+          cueDeflectArrowMesh.visible = true;
+        } else {
+          cueDeflectLine.visible = false;
+          cueDeflectArrowMesh.visible = false;
+        }
       } else {
         cueDeflectLine.visible = false;
+        cueDeflectArrowMesh.visible = false;
       }
     } else {
+      // 未直接瞄准球（如吃库解球/空台走位）：显示含左右加塞吃库反弹的球宽母球走位箭头
       ghostRing.material.color.setHex(0xe2e8f0);
       targetDirLine.visible = false;
-      cueDeflectLine.visible = false;
+      targetArrowMesh.visible = false;
+
+      if (preview && preview.cuePathBefore.length >= 2) {
+        let startIdx = 0;
+        let minD = Infinity;
+        for (let i = 0; i < preview.cuePathBefore.length; i++) {
+          const d = Math.hypot(preview.cuePathBefore[i][0] - hit.gx, preview.cuePathBefore[i][1] - hit.gz);
+          if (d < minD) {
+            minD = d;
+            startIdx = i;
+          }
+        }
+        const postCushion = preview.cuePathBefore.slice(startIdx);
+        const cuePts = postCushion.length >= 2
+          ? truncatePreviewPath(postCushion, diffPreset.cueLen, 0.0028)
+          : [];
+        if (cuePts.length >= 2) {
+          const cueColor = preview.cuePocketed ? 0xf87171 : 0x60a5fa;
+          cueDeflectLine.material.color.setHex(cueColor);
+          cueDeflectLineGeo.setFromPoints(cuePts.map((p) => new THREE.Vector3(p.x, lineY * 0.82, p.z)));
+          cueDeflectLine.visible = true;
+
+          cueDeflectArrowMesh.material.color.setHex(cueColor);
+          updateArrowRibbonGeometry(cueDeflectArrowGeo, cuePts, SPEC.ballDiameter);
+          cueDeflectArrowMesh.visible = true;
+        } else {
+          cueDeflectLine.visible = false;
+          cueDeflectArrowMesh.visible = false;
+        }
+      } else {
+        cueDeflectLine.visible = false;
+        cueDeflectArrowMesh.visible = false;
+      }
     }
+
+    // 计算并绘制随难度缩放的母球停止区域（业余紧凑 / 职业适中 / 大师宽范围；预计母球摔袋亮红预警）
+    if (preview && preview.cueEnd) {
+      const stopRadius = THREE.MathUtils.clamp(
+        diffPreset.stopBaseRadius +
+          preview.cueTravelDist * diffPreset.stopDistScale +
+          preview.cueBounceCount * diffPreset.stopBounceScale,
+        diffPreset.stopMinRadius,
+        diffPreset.stopMaxRadius
+      );
+      updateClippedStopZone(
+        cueStopZone,
+        preview.cueEnd[0],
+        preview.cueEnd[1],
+        stopRadius,
+        preview.cuePocketed,
+        diffPreset
+      );
+    } else {
+      cueStopZone.group.visible = false;
+    }
+  } else {
+    cueStopZone.group.visible = false;
   }
 }
 
@@ -1684,7 +2393,8 @@ let prevTime = performance.now();
 
 function animate(now) {
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, (now - prevTime) * 0.001);
+  const realDt = Math.min(0.25, Math.max(0, (now - prevTime) * 0.001));
+  const dt = Math.min(0.05, realDt);
   prevTime = now;
 
   // 1. 键盘微调瞄准角、Shift 超精细鼠标/键盘降速、Alt+方向键调击球点与空格蓄力
@@ -1761,42 +2471,76 @@ function animate(now) {
       }
     }
 
-    // 空格键平滑往返蓄力
+    // 空格键按真实时间平滑蓄力（蓄力到底时停顿 0.40s 再向回摆动，防止想满力出杆时突然回弹）
     if (spaceCharging) {
-      game.power += spaceChargeDir * dt * 0.78;
-      if (game.power >= 1) { game.power = 1; spaceChargeDir = -1; }
-      else if (game.power <= 0.05) { game.power = 0.05; spaceChargeDir = 1; }
+      if (spacePauseTimer > 0) {
+        spacePauseTimer -= realDt;
+      } else {
+        game.power += spaceChargeDir * realDt * 0.78;
+        if (game.power >= 1) {
+          game.power = 1;
+          spaceChargeDir = -1;
+          spacePauseTimer = 0.40;
+        } else if (game.power <= 0.05) {
+          game.power = 0.05;
+          spaceChargeDir = 1;
+        }
+      }
       updatePowerUI(game.power);
     }
   }
 
-  // 2. AI 思考与自动瞄准出杆流程
+  // 2. AI 思考与自动瞄准出杆流程（通过 Web Worker 异步推演，不阻塞主线程）
   if (game.phase === 'AI_THINKING') {
-    if (!game.aiPlan) {
-      game.aiPlan = computeOpponentAIShot(balls, game.targetStage, game.seqColorIndex);
+    if (!game.aiPlan && !game.aiRequestInFlight) {
+      game.aiRequestInFlight = true;
+      const snapshot = balls.map((b) => ({
+        id: b.id,
+        type: b.type,
+        value: b.value,
+        state: b.state,
+        x: b.x,
+        z: b.z
+      }));
+      coach.requestOpponentShot(
+        {
+          balls: snapshot,
+          targetStage: game.targetStage,
+          seqColorIndex: game.seqColorIndex,
+          difficulty: game.difficulty
+        },
+        (shot) => {
+          game.aiRequestInFlight = false;
+          if (game.phase === 'AI_THINKING') {
+            game.aiPlan = shot;
+          }
+        }
+      );
     }
-    // 平滑将球杆转到 AI 瞄准方向
-    let diff = game.aiPlan.angle - game.aimAngle;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    game.aimAngle += diff * Math.min(1, dt * 6.5);
-    game.spinX = game.aiPlan.spinX;
-    game.spinY = game.aiPlan.spinY;
-    updateSpinUI();
+    if (game.aiPlan) {
+      // 平滑将球杆转到 AI 瞄准方向
+      let diff = game.aiPlan.angle - game.aimAngle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      game.aimAngle += diff * Math.min(1, dt * 6.5);
+      game.spinX = game.aiPlan.spinX;
+      game.spinY = game.aiPlan.spinY;
+      updateSpinUI();
 
-    game.aiTimer -= dt;
-    if (game.aiTimer <= 0.35) {
-      game.power = THREE.MathUtils.lerp(game.power, game.aiPlan.power, Math.min(1, dt * 8));
-      updatePowerUI(game.power);
-    }
-    if (game.aiTimer <= 0 && Math.abs(diff) < 0.025) {
-      executeStrike(game.aiPlan.power);
+      game.aiTimer -= realDt;
+      if (game.aiTimer <= 0.35) {
+        game.power = THREE.MathUtils.lerp(game.power, game.aiPlan.power, Math.min(1, dt * 8));
+        updatePowerUI(game.power);
+      }
+      if (game.aiTimer <= 0 && Math.abs(diff) < 0.025) {
+        executeStrike(game.aiPlan.power);
+      }
     }
   }
 
-  // 3. 物理步进与球局静止判定
+  // 3. 物理步进与球局静止判定（按真实时间固定步长推进）
   if (game.phase === 'BALLS_MOVING') {
-    const moving = stepPhysics(dt);
+    const moving = stepPhysics(realDt);
     if (!moving) {
       evaluateShotOutcome();
     }

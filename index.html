@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>真实比例 3D 斯诺克大师赛 · WPBSA 官方赛事规格 (Three.js)</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='35%25' cy='30%25' r='65%25'%3E%3Cstop offset='0%25' stop-color='%23f87171'/%3E%3Cstop offset='55%25' stop-color='%23b91c1c'/%3E%3Cstop offset='100%25' stop-color='%23450a0a'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='30' fill='url(%23g)'/%3E%3Ccircle cx='23' cy='21' r='6' fill='%23ffffff' fill-opacity='0.45'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./css/style.css" />
   <script type="importmap">
     {
@@ -28,8 +29,8 @@
     <div class="sb-player active" id="sb-p0">
       <span class="sb-turn-dot"></span>
       <div>
-        <div class="sb-name" id="p0-name">玩家 1</div>
-        <div class="sb-sub" id="p0-sub">当前击球</div>
+        <div class="sb-name" id="p0-name">单人练习</div>
+        <div class="sb-sub" id="p0-sub">击球中</div>
       </div>
       <div class="sb-score" id="p0-score">0</div>
     </div>
@@ -41,14 +42,16 @@
       <div class="sb-meta">
         <span>单杆 <strong id="break-val">0</strong></span>
         <span>余红 <strong id="reds-left">15</strong></span>
+        <span>余分 <strong id="points-left">147</strong></span>
         <span>最高 <strong id="high-break">0</strong></span>
+        <span class="snooker-badge" id="snooker-badge">需斯诺克</span>
       </div>
     </div>
     <div class="sb-player right" id="sb-p1">
       <span class="sb-turn-dot"></span>
       <div>
-        <div class="sb-name" id="p1-name">大师 AI</div>
-        <div class="sb-sub" id="p1-sub">等待中</div>
+        <div class="sb-name" id="p1-name">罚分记录</div>
+        <div class="sb-sub" id="p1-sub">犯规累计</div>
       </div>
       <div class="sb-score" id="p1-score">0</div>
     </div>
@@ -60,17 +63,19 @@
       <button class="mini-btn active" data-mode="solo" title="单人147清台练习">单人练习</button>
       <button class="mini-btn" data-mode="ai" title="与智能斯诺克AI对决">人机对战</button>
       <button class="mini-btn" data-mode="pvp" title="双人轮流本地对战">双人对战</button>
+      <button class="mini-btn" id="btn-difficulty" title="切换难度（调节走位提示线长度与 AI 准度）">🎯 职业</button>
     </div>
     <div class="panel-card mode-row">
       <button class="mini-btn danger" id="btn-restart" title="重新摆放全部22颗球开始新局">🔄 重开</button>
-      <button class="mini-btn" id="btn-reposition" title="将母球重新在D区内自由摆球（练习模式随时可用）">⚪ D区摆球</button>
+      <button class="mini-btn" id="btn-undo" title="撤销上一杆（单人练习模式可用）">↩ 撤销</button>
+      <button class="mini-btn" id="btn-reposition" title="将母球重新在D区内自由摆球（练习模式或开球前可用）">⚪ D区摆球</button>
       <button class="mini-btn active" id="btn-sound" title="开关击球音效">🔊 音效</button>
       <button class="mini-btn" id="btn-help" title="查看操作指南与斯诺克规则">❓ 玩法</button>
     </div>
   </div>
 
   <!-- 右上角 WPBSA 精确规格参数表 -->
-  <aside class="spec-panel">
+  <aside class="spec-panel" id="spec-panel">
     <div class="spec-header" id="spec-toggle" title="点击展开/收起 WPBSA 精确规格">
       <span>📐 WPBSA 1:1 赛事规格</span>
       <small id="spec-toggle-text">展开</small>
@@ -134,14 +139,20 @@
       <div class="spin-readout" id="spin-readout">中杆 · 无塞</div>
     </div>
 
-    <div class="power-card">
+    <div class="power-card" id="power-card">
       <div class="power-label">拉杆出杆</div>
       <div class="power-track" id="power-track" title="按住向下拉蓄力，松开即出杆；拉回顶部取消">
         <div class="power-fill" id="power-fill"></div>
+        <div class="power-preview-mark" id="power-preview-mark" title="当前走位预演参考力度"></div>
         <div class="power-coach-mark" id="power-coach-mark"></div>
         <div class="power-handle" id="power-handle"></div>
       </div>
       <div class="power-pct" id="power-pct">0%</div>
+      <div class="preview-power-row" title="调整走位预演参考力度（W/S、↑/↓ 或滚轮）；蓄力时自动切换为实时力度">
+        <button class="mini-step-btn" id="btn-preview-minus" type="button">−</button>
+        <span class="preview-power-val" id="preview-power-val">预演45%</span>
+        <button class="mini-step-btn" id="btn-preview-plus" type="button">+</button>
+      </div>
       <div class="power-hint">下拉松手击球<br/>或按住 空格键</div>
     </div>
   </div>
@@ -183,16 +194,16 @@
   <!-- 底部视角与比例检验栏 -->
   <div class="dock">
     <div class="dock-bar">
-      <button class="btn active" data-cam="aim">🎯 瞄准视角 <kbd>0</kbd></button>
-      <button class="btn" data-cam="classic">全景 <kbd>1</kbd></button>
-      <button class="btn" data-cam="tv">转播 <kbd>2</kbd></button>
-      <button class="btn" data-cam="top">俯视 <kbd>3</kbd></button>
+      <button class="btn active" data-cam="aim">🎯 瞄准视角 <kbd>1</kbd></button>
+      <button class="btn" data-cam="classic">全景 <kbd>2</kbd></button>
+      <button class="btn" data-cam="tv">转播 <kbd>3</kbd></button>
+      <button class="btn" data-cam="top">俯视 <kbd>4</kbd></button>
       <button class="btn" data-cam="corner">底袋 <kbd>5</kbd></button>
       <button class="btn" data-cam="middle">中袋 <kbd>6</kbd></button>
 
       <span class="dock-divider"></span>
 
-      <button class="btn toggle-on" id="btn-aimline" title="开关瞄准辅助线与目标球走位预测">✨ 瞄准线</button>
+      <button class="btn toggle-on" id="btn-aimline" title="开关球宽箭头走位线、击球点动态轨迹与母球停止区">✨ 瞄准线</button>
       <button class="btn" id="btn-coach" title="开关 AI 智能选球与走位指导 (快捷键 G)">🧠 AI指导 <kbd>G</kbd></button>
       <button class="btn" id="btn-dimensions" title="显示/隐藏 3D 真实毫米尺寸标注">📏 尺寸 <kbd>M</kbd></button>
       <button class="btn" id="btn-gauge" title="在袋口放置52.5mm参考球检验袋口间隙">🟡 检球</button>
@@ -200,11 +211,62 @@
       <button class="btn" id="btn-hide-ui" title="隐藏界面纯享观赏">👁 <kbd>H</kbd></button>
     </div>
     <div class="hint-line">
-      瞄准视角：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰高低）· Alt+↑↓←→调击球点 · 空格/拉杆出杆
+      瞄准视角(1)：左键拖转瞄准 · 单击球切换目标 · A/D或←/→微调（Shift+←/→ 0.01°精瞄，Shift+↑/↓ 俯仰）· Alt+方向键调击球点 · W/S或↑/↓调预演力度 · 空格/拉杆出杆
     </div>
   </div>
 
   <button class="btn restore-ui-btn" id="btn-restore-ui">👁 显示界面 (H)</button>
+
+  <!-- 开局模式与难度选择菜单 -->
+  <div class="help-modal open" id="start-modal">
+    <div class="start-card">
+      <h2>🎱 真实比例 3D 斯诺克大师赛</h2>
+      <p class="start-subtitle">WPBSA 1:1 官方赛事规格 · 刚体物理引擎 · 智能 AI 走位指导</p>
+      <div class="start-section">
+        <div class="start-label">选择模式</div>
+        <div class="start-options" id="start-mode-opts">
+          <button class="start-opt active" data-start-mode="solo"><strong>单人练习</strong><small>147 清台 · 支持撤销重打</small></button>
+          <button class="start-opt" data-start-mode="ai"><strong>人机对战</strong><small>与分级智能 AI 对决</small></button>
+          <button class="start-opt" data-start-mode="pvp"><strong>双人对战</strong><small>本地轮流标准赛制</small></button>
+        </div>
+      </div>
+      <div class="start-section">
+        <div class="start-label">难度、走位提示线与母球停止区大小</div>
+        <div class="start-options" id="start-diff-opts">
+          <button class="start-opt" data-start-diff="amateur"><strong>业余</strong><small>长箭头线 · 紧凑停止区 · 温和 AI</small></button>
+          <button class="start-opt active" data-start-diff="pro"><strong>职业</strong><small>中箭头线 · 适中停止区 · 竞技 AI</small></button>
+          <button class="start-opt" data-start-diff="master"><strong>大师</strong><small>短箭头线 · 宽范围停止区 · 顶尖 AI</small></button>
+        </div>
+      </div>
+      <button class="btn active start-go-btn" id="btn-start-play">开始比赛</button>
+    </div>
+  </div>
+
+  <!-- 切换模式确认弹窗 -->
+  <div class="gameover-modal" id="confirm-modal">
+    <div class="gameover-card">
+      <h2 id="confirm-title">确认切换模式？</h2>
+      <p id="confirm-desc">当前对局正在进行中，切换模式将清空本局进度并重新开球。</p>
+      <div class="modal-btn-row">
+        <button class="btn" id="btn-confirm-cancel">取消</button>
+        <button class="btn active" id="btn-confirm-ok">确认切换</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 对手犯规后决策弹窗（继续自己打 / 让对手再打 / 自由球 / Miss复位重打） -->
+  <div class="gameover-modal" id="foul-modal">
+    <div class="gameover-card foul-card">
+      <h2 id="foul-modal-title">⚖️ 对手犯规</h2>
+      <p id="foul-modal-desc">请选择下一杆处理方式</p>
+      <div class="foul-btn-col">
+        <button class="btn active" id="btn-foul-play">由我继续击球</button>
+        <button class="btn" id="btn-foul-freeball" style="display:none;">🌟 声明自由球 (Free Ball)</button>
+        <button class="btn" id="btn-foul-putback">让对手继续击球</button>
+        <button class="btn" id="btn-foul-miss" style="display:none;">↩ 判 Miss · 复位由对手重打</button>
+      </div>
+    </div>
+  </div>
 
   <!-- 玩法与操作指南弹窗 -->
   <div class="help-modal" id="help-modal">
@@ -215,16 +277,16 @@
       </h2>
       <div class="help-grid">
         <div class="help-item">
-          <strong>1. 自由视角与精准瞄准：</strong>在默认的 <b>瞄准视角 (0)</b> 下，鼠标 <b>左键拖动</b> 绕母球 360° 旋转即同步瞄准（按住 <b>Shift + 左键拖动</b> 灵敏度降为 1/10），<b>单击任意球</b> 可直接将其设为目标球并平滑转换视角；也可用 <b>A / D</b> 或 <b>← / →</b> 旋转球杆，按住 <b>Shift</b> 轻点可做 <b>0.01°</b> 超精细微调，<b>Shift + ↑ / ↓</b> 可抬高或压低瞄准视角。击球瞬间将自动切至从球杆方向看全整张球桌的 <b>转播视角 (2)</b>，球停稳后自动切回瞄准视角。
+          <strong>1. 自由视角与精准瞄准：</strong>在默认的 <b>瞄准视角 (1)</b> 下，鼠标 <b>左键拖动</b> 绕母球 360° 旋转即同步瞄准（按住 <b>Shift + 左键拖动</b> 灵敏度降为 1/10），<b>单击任意球</b> 可直接将其设为目标球并平滑转换视角；也可用 <b>A / D</b> 或 <b>← / →</b> 旋转球杆，按住 <b>Shift</b> 轻点可做 <b>0.01°</b> 超精细微调，<b>Shift + ↑ / ↓</b> 可抬高或压低瞄准视角。击球瞬间自动切至 <b>转播视角 (3)</b>，球停稳后自动切回瞄准视角。数字键 <b>1~6</b> 对应 瞄准/全景/转播/俯视/底袋/中袋。
         </div>
         <div class="help-item">
-          <strong>2. 出杆蓄力（两种方式）：</strong>用鼠标按住右侧 <b>拉杆蓄力槽</b> 向下拉并松开即可出杆（拉回顶部可取消）；或直接按住键盘 <b>Space 空格键</b> 平滑蓄力、松开出杆（按 <b>Esc</b> 取消）。
+          <strong>2. 动态球宽走位箭头与母球停止区：</strong>调整击球点（高低杆/左右塞）或力度（<b>W / S</b>、<b>↑ / ↓</b>、右侧预演调节或实时蓄力拉杆）时，<b>52.5 mm 球宽走位箭头</b> 会按 240Hz 真实刚体物理实时计算高杆跟进、低杆缩杆曲线与加塞吃库反弹，并在台面标出 <b>母球停止区域</b>（预计摔袋自动亮红预警）。左上角切换 <b>难度（业余/职业/大师）</b> 可同步调节箭头线长短、停止区大小与 AI 强度。
         </div>
         <div class="help-item">
-          <strong>3. 高杆 / 低杆缩杆 / 左右加塞：</strong>点击、拖动右侧 <b>母球击球点罗盘</b>，或按 <b>Alt + ↑/↓/←/→</b> 即可调节击打点（顶部高杆跟进、底部低杆缩杆、左右加塞）。每次击球完毕后击球点会自动复位至中点。
+          <strong>3. 出杆蓄力与杆法调节：</strong>用鼠标按住右侧 <b>拉杆蓄力槽</b> 向下拉并松开，或按住 <b>Space 空格键</b> 蓄力（到底时停顿 0.4s 再回摆，按 <b>Esc</b> 取消）；点击拖动 <b>击球点罗盘</b> 或按 <b>Alt + ↑/↓/←/→</b> 调节击球点（击球完毕后自动归中）。台泥采用实测赛级纯滚动减速度（<code>0.13 m/s²</code>）。
         </div>
         <div class="help-item">
-          <strong>4. 正宗 WPBSA 斯诺克规则：</strong>红球 (1分) 与彩球 (黄2 绿3 棕4 蓝5 粉6 黑7) 交替击打；有红球时打进彩球自动重新置点；15颗红球清完后按 <b>黄→绿→棕→蓝→粉→黑</b> 顺序清台。犯规（摔袋/空杆/先撞错球/进错球）罚 4~7 分，母球落袋后在 <b>D 区半圆内</b> 自由摆球！
+          <strong>4. 正宗 WPBSA 斯诺克规则：</strong>红球 (1分) 与指定彩球 (黄2 绿3 棕4 蓝5 粉6 黑7) 交替击打；有红球时打进彩球自动重新置点；清红后按 <b>黄→绿→棕→蓝→粉→黑</b> 顺序清台。支持 <b>贴球提示、对手犯规后选择让杆 / 自由球 / Miss 复位重打、最后一颗黑球犯规即分胜负、平分抛硬币争黑球</b> 以及单人模式 <b>撤销重打</b>！
         </div>
       </div>
     </div>

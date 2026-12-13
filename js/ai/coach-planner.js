@@ -222,7 +222,7 @@ export function computeCoachPlan(payload) {
   );
 
   const topK = geoCands.slice(0, 5);
-  const coarsePowers = [0.24, 0.36, 0.48, 0.62, 0.76];
+  const coarsePowers = [0.18, 0.28, 0.40, 0.54, 0.70];
   const coarseSpinYs = [-0.75, -0.35, 0, 0.35, 0.75];
 
   let bestOverall = null;
@@ -230,7 +230,7 @@ export function computeCoachPlan(payload) {
 
   for (let ci = 0; ci < topK.length; ci++) {
     const cand = topK[ci];
-    const minPow = Math.max(0.2, Math.min(0.42, 0.18 + (cand.distCue + cand.distPkt) * 0.11));
+    const minPow = Math.max(0.14, Math.min(0.34, 0.12 + (cand.distCue + cand.distPkt) * 0.075));
 
     for (let pi = 0; pi < coarsePowers.length; pi++) {
       const power = Math.max(minPow, coarsePowers[pi]);
@@ -373,36 +373,51 @@ export function computeCoachPlan(payload) {
     };
   }
 
-  // 兜底：无高把握进攻线路时，推荐轻蹭合法球并把母球送回开球区做安全球
+  // 兜底：无高把握进攻线路时，优先尝试做斯诺克（遮挡对手直线）或把母球送回开球区做安全球
   let bestSafe = null;
   for (let i = 0; i < Math.min(6, legal.length); i++) {
     const t = legal[i];
     const baseAng = Math.atan2(t.z - cue.z, t.x - cue.x);
-    for (const offset of [0, -0.025, 0.025]) {
-      const ang = baseAng + offset;
-      const res = simulateShotHeadless(snapshotBalls, ang, 0.34, 0, -0.15, true);
-      if (res.firstHitId !== t.id || res.pocketedIds.includes(cue.id)) continue;
-      const safeScore = res.cue.z * 40 - Math.abs(res.cue.x) * 8;
-      if (!bestSafe || safeScore > bestSafe.safeScore) {
-        bestSafe = {
-          mode: 'SAFETY',
-          targetId: t.id,
-          targetType: t.type,
-          pocketId: null,
-          gx: t.x - Math.cos(ang) * SPEC.ballDiameter,
-          gz: t.z - Math.sin(ang) * SPEC.ballDiameter,
-          angle: ang,
-          power: 0.34,
-          spinX: 0,
-          spinY: -0.15,
-          stableCount: 2,
-          cuePath: res.cuePath,
-          cueEnd: [res.cue.x, res.cue.z],
-          nextTargetId: null,
-          nextTargetType: null,
-          nextPocketId: null,
-          safeScore
-        };
+    for (const offset of [0, -0.028, 0.028, -0.055, 0.055]) {
+      for (const pwr of [0.30, 0.42]) {
+        const ang = baseAng + offset;
+        const res = simulateShotHeadless(snapshotBalls, ang, pwr, 0, -0.15, true);
+        if (res.firstHitId !== t.id || res.pocketedIds.includes(cue.id)) continue;
+
+        // 检查击球后对手是否被做斯诺克（看不到任何合法目标球）
+        const nextTargets = getLegalTargets(res.simBalls, targetStage, seqColorIndex);
+        let clearLines = 0;
+        for (let k = 0; k < nextTargets.length; k++) {
+          const nt = nextTargets[k];
+          if (isPathClear(res.simBalls, res.cue.x, res.cue.z, nt.x, nt.z, res.cue.id, nt.id)) {
+            clearLines++;
+            if (clearLines >= 3) break;
+          }
+        }
+        const snookerBonus = clearLines === 0 ? 85 : (clearLines === 1 ? 25 : 0);
+        const safeScore = snookerBonus + res.cue.z * 42 - Math.abs(res.cue.x) * 8;
+
+        if (!bestSafe || safeScore > bestSafe.safeScore) {
+          bestSafe = {
+            mode: 'SAFETY',
+            targetId: t.id,
+            targetType: t.type,
+            pocketId: null,
+            gx: t.x - Math.cos(ang) * SPEC.ballDiameter,
+            gz: t.z - Math.sin(ang) * SPEC.ballDiameter,
+            angle: ang,
+            power: pwr,
+            spinX: 0,
+            spinY: -0.15,
+            stableCount: clearLines === 0 ? 3 : 2,
+            cuePath: res.cuePath,
+            cueEnd: [res.cue.x, res.cue.z],
+            nextTargetId: null,
+            nextTargetType: null,
+            nextPocketId: null,
+            safeScore
+          };
+        }
       }
     }
   }
@@ -430,10 +445,16 @@ export function computeCoachPlan(payload) {
   };
 }
 
+const AI_DIFFICULTY_NOISE = {
+  amateur: { angleJitter: 0.036, powerJitter: 0.075 },
+  pro:     { angleJitter: 0.015, powerJitter: 0.032 },
+  master:  { angleJitter: 0.0045, powerJitter: 0.010 }
+};
+
 /**
- * 供“人机对战”大师 AI 对手调用（复用两步走位规划 + 轻微拟人误差）
+ * 供“人机对战”AI 对手调用（复用两步走位规划 + 按难度分级的拟人角度与力度误差）
  */
-export function computeOpponentAIShot(balls, targetStage, seqColorIndex) {
+export function computeOpponentAIShot(balls, targetStage, seqColorIndex, difficulty = 'pro') {
   const snapshot = balls.map((b) => ({
     id: b.id,
     type: b.type,
@@ -444,10 +465,12 @@ export function computeOpponentAIShot(balls, targetStage, seqColorIndex) {
   }));
   const plan = computeCoachPlan({ balls: snapshot, targetStage, seqColorIndex });
   if (!plan) return { angle: -Math.PI / 2, power: 0.45, spinX: 0, spinY: 0 };
-  const jitter = (Math.random() - 0.5) * 0.009;
+  const noise = AI_DIFFICULTY_NOISE[difficulty] || AI_DIFFICULTY_NOISE.pro;
+  const angleJitter = (Math.random() - 0.5) * 2 * noise.angleJitter;
+  const powerJitter = (Math.random() - 0.5) * 2 * noise.powerJitter;
   return {
-    angle: plan.angle + jitter,
-    power: plan.power,
+    angle: plan.angle + angleJitter,
+    power: Math.max(0.12, Math.min(1, plan.power + powerJitter)),
     spinX: plan.spinX,
     spinY: plan.spinY
   };

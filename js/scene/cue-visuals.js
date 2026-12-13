@@ -408,14 +408,93 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
   );
   targetDirLine.frustumCulled = false;
   aimAssistGroup.add(targetDirLine);
+
+  const targetArrowGeo = new THREE.BufferGeometry();
+  const targetArrowMat = new THREE.MeshBasicMaterial({
+    color: 0x4ade80,
+    transparent: true,
+    opacity: 0.36,
+    side: THREE.DoubleSide,
+    depthWrite: false
+  });
+  const targetArrowMesh = new THREE.Mesh(targetArrowGeo, targetArrowMat);
+  targetArrowMesh.frustumCulled = false;
+  aimAssistGroup.add(targetArrowMesh);
   
   const cueDeflectLineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
   const cueDeflectLine = new THREE.Line(
     cueDeflectLineGeo,
-    new THREE.LineBasicMaterial({ color: 0x60a5fa, transparent: true, opacity: 0.65 })
+    new THREE.LineBasicMaterial({ color: 0x60a5fa, transparent: true, opacity: 0.72 })
   );
   cueDeflectLine.frustumCulled = false;
   aimAssistGroup.add(cueDeflectLine);
+
+  const cueDeflectArrowGeo = new THREE.BufferGeometry();
+  const cueDeflectArrowMat = new THREE.MeshBasicMaterial({
+    color: 0x60a5fa,
+    transparent: true,
+    opacity: 0.32,
+    side: THREE.DoubleSide,
+    depthWrite: false
+  });
+  const cueDeflectArrowMesh = new THREE.Mesh(cueDeflectArrowGeo, cueDeflectArrowMat);
+  cueDeflectArrowMesh.frustumCulled = false;
+  aimAssistGroup.add(cueDeflectArrowMesh);
+
+  // 母球停止区域 3D 指示组（贴合台面且自动沿库边内径裁剪，绝不穿模实木库边）
+  const STOP_ZONE_SEGS = 48;
+  const cueStopZoneGroup = new THREE.Group();
+  cueStopZoneGroup.visible = false;
+  aimAssistGroup.add(cueStopZoneGroup);
+
+  const stopFillPositions = new Float32Array(STOP_ZONE_SEGS * 3 * 3);
+  const cueStopFillGeo = new THREE.BufferGeometry();
+  cueStopFillGeo.setAttribute('position', new THREE.BufferAttribute(stopFillPositions, 3));
+  const cueStopFillMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.18,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  const cueStopFill = new THREE.Mesh(cueStopFillGeo, cueStopFillMat);
+  cueStopFill.frustumCulled = false;
+  cueStopZoneGroup.add(cueStopFill);
+
+  const stopRingPositions = new Float32Array(STOP_ZONE_SEGS * 3);
+  const cueStopRingGeo = new THREE.BufferGeometry();
+  cueStopRingGeo.setAttribute('position', new THREE.BufferAttribute(stopRingPositions, 3));
+  const cueStopRingMat = new THREE.LineBasicMaterial({
+    color: 0x7dd3fc,
+    transparent: true,
+    opacity: 0.82,
+    depthWrite: false
+  });
+  const cueStopRing = new THREE.LineLoop(cueStopRingGeo, cueStopRingMat);
+  cueStopRing.frustumCulled = false;
+  cueStopZoneGroup.add(cueStopRing);
+
+  const cueStopInnerDotMat = new THREE.MeshBasicMaterial({
+    color: 0xe0f2fe,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  const cueStopInnerDot = new THREE.Mesh(new THREE.CircleGeometry(0.011, 20), cueStopInnerDotMat);
+  cueStopInnerDot.rotation.x = -Math.PI / 2;
+  cueStopZoneGroup.add(cueStopInnerDot);
+
+  const cueStopZone = {
+    group: cueStopZoneGroup,
+    segs: STOP_ZONE_SEGS,
+    fillGeo: cueStopFillGeo,
+    fillMat: cueStopFillMat,
+    ringGeo: cueStopRingGeo,
+    ringMat: cueStopRingMat,
+    innerDot: cueStopInnerDot,
+    innerDotMat: cueStopInnerDotMat
+  };
   
   // D 区摆球高亮半圆指示贴片
   const dZoneHighlight = new THREE.Mesh(
@@ -516,8 +595,13 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
     ghostRing,
     targetDirLine,
     targetDirLineGeo,
+    targetArrowMesh,
+    targetArrowGeo,
     cueDeflectLine,
     cueDeflectLineGeo,
+    cueDeflectArrowMesh,
+    cueDeflectArrowGeo,
+    cueStopZone,
     dZoneHighlight,
     selectedTargetRing,
     coachGroup,
@@ -536,6 +620,164 @@ export function createCueAndAssistVisuals(scene, brassMaterial, renderer = null)
       coachNextLineGeo
     }
   };
+}
+
+// 将折线路径构建为与斯诺克球等宽（52.5mm）的扁平箭头带几何体
+export function updateArrowRibbonGeometry(
+  geo,
+  points,
+  width = SPEC.ballDiameter,
+  headLength = SPEC.ballDiameter * 1.12,
+  headWidth = SPEC.ballDiameter * 1.44
+) {
+  if (!points || points.length < 2) {
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+    return;
+  }
+
+  // 过滤过近的重复点
+  const clean = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const prev = clean[clean.length - 1];
+    const p = points[i];
+    if (Math.hypot(p.x - prev.x, p.z - prev.z) > 1e-4) {
+      clean.push(p);
+    }
+  }
+  if (clean.length < 2) {
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+    return;
+  }
+
+  // 计算每段长度与总长度
+  const segLens = [];
+  let totalLen = 0;
+  for (let i = 0; i < clean.length - 1; i++) {
+    const len = Math.hypot(clean[i + 1].x - clean[i].x, clean[i + 1].z - clean[i].z);
+    segLens.push(len);
+    totalLen += len;
+  }
+  if (totalLen < 0.008) {
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+    return;
+  }
+
+  const effHeadLen = Math.min(headLength, totalLen * 0.48);
+  const shaftTargetLen = Math.max(0.001, totalLen - effHeadLen);
+  const y = clean[0].y;
+
+  // 截取箭杆折线（总长减去箭头长度）
+  const shaftPts = [clean[0]];
+  let accum = 0;
+  let endDirX = 1;
+  let endDirZ = 0;
+  for (let i = 0; i < segLens.length; i++) {
+    const len = segLens[i];
+    const a = clean[i];
+    const b = clean[i + 1];
+    const ux = (b.x - a.x) / len;
+    const uz = (b.z - a.z) / len;
+    if (accum + len >= shaftTargetLen) {
+      const rem = shaftTargetLen - accum;
+      shaftPts.push(new THREE.Vector3(a.x + ux * rem, y, a.z + uz * rem));
+      endDirX = ux;
+      endDirZ = uz;
+      break;
+    } else {
+      shaftPts.push(b);
+      accum += len;
+      endDirX = ux;
+      endDirZ = uz;
+    }
+  }
+
+  const tipPt = clean[clean.length - 1];
+  const lastSegStart = shaftPts[shaftPts.length - 1];
+  const tipDx = tipPt.x - lastSegStart.x;
+  const tipDz = tipPt.z - lastSegStart.z;
+  const tipDist = Math.hypot(tipDx, tipDz);
+  if (tipDist > 1e-4) {
+    endDirX = tipDx / tipDist;
+    endDirZ = tipDz / tipDist;
+  }
+
+  const halfW = width * 0.5;
+  const leftPts = [];
+  const rightPts = [];
+
+  for (let i = 0; i < shaftPts.length; i++) {
+    const p = shaftPts[i];
+    let nx, nz;
+    if (i === 0) {
+      const b = shaftPts[1];
+      const len = Math.hypot(b.x - p.x, b.z - p.z) || 1;
+      const ux = (b.x - p.x) / len;
+      const uz = (b.z - p.z) / len;
+      nx = -uz;
+      nz = ux;
+      leftPts.push([p.x + nx * halfW, p.z + nz * halfW]);
+      rightPts.push([p.x - nx * halfW, p.z - nz * halfW]);
+    } else if (i === shaftPts.length - 1) {
+      const a = shaftPts[i - 1];
+      const len = Math.hypot(p.x - a.x, p.z - a.z) || 1;
+      const ux = (p.x - a.x) / len;
+      const uz = (p.z - a.z) / len;
+      nx = -uz;
+      nz = ux;
+      leftPts.push([p.x + nx * halfW, p.z + nz * halfW]);
+      rightPts.push([p.x - nx * halfW, p.z - nz * halfW]);
+    } else {
+      const a = shaftPts[i - 1];
+      const b = shaftPts[i + 1];
+      const len1 = Math.hypot(p.x - a.x, p.z - a.z) || 1;
+      const len2 = Math.hypot(b.x - p.x, b.z - p.z) || 1;
+      const u1x = (p.x - a.x) / len1, u1z = (p.z - a.z) / len1;
+      const u2x = (b.x - p.x) / len2, u2z = (b.z - p.z) / len2;
+      const n1x = -u1z, n1z = u1x;
+      const n2x = -u2z, n2z = u2x;
+      let mx = n1x + n2x;
+      let mz = n1z + n2z;
+      const mLen = Math.hypot(mx, mz);
+      if (mLen < 1e-4) {
+        nx = n1x; nz = n1z;
+        leftPts.push([p.x + nx * halfW, p.z + nz * halfW]);
+        rightPts.push([p.x - nx * halfW, p.z - nz * halfW]);
+      } else {
+        mx /= mLen; mz /= mLen;
+        const cosHalf = Math.max(0.45, mx * n1x + mz * n1z);
+        const miterLen = Math.min(halfW * 1.9, halfW / cosHalf);
+        leftPts.push([p.x + mx * miterLen, p.z + mz * miterLen]);
+        rightPts.push([p.x - mx * miterLen, p.z - mz * miterLen]);
+      }
+    }
+  }
+
+  const verts = [];
+  const pushTri = (ax, az, bx, bz, cx, cz) => {
+    verts.push(ax, y, az, bx, y, bz, cx, y, cz);
+  };
+
+  // 箭杆四边形带
+  for (let i = 0; i < shaftPts.length - 1; i++) {
+    const l0 = leftPts[i], r0 = rightPts[i];
+    const l1 = leftPts[i + 1], r1 = rightPts[i + 1];
+    pushTri(l0[0], l0[1], r0[0], r0[1], l1[0], l1[1]);
+    pushTri(r0[0], r0[1], r1[0], r1[1], l1[0], l1[1]);
+  }
+
+  // 末端三角形箭头
+  const hNx = -endDirZ;
+  const hNz = endDirX;
+  const headHalfW = (headWidth * 0.5) * Math.min(1, effHeadLen / Math.max(0.01, headLength * 0.65));
+  const base = shaftPts[shaftPts.length - 1];
+  pushTri(
+    base.x + hNx * headHalfW, base.z + hNz * headHalfW,
+    base.x - hNx * headHalfW, base.z - hNz * headHalfW,
+    tipPt.x, tipPt.z
+  );
+
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.computeBoundingSphere();
 }
 
 // 射线求交精确预测母球前进第一个碰撞点（球或库边）
@@ -577,9 +819,21 @@ export function traceAimRay(balls, cueBall, startX, startZ, dirX, dirZ) {
   };
 }
 
-// 追踪目标球/母球预测轨迹（支持碰库截断 + 吃库反弹预览，袋口区域不误反弹）
-export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, lineY, maxBounces = 1) {
+// 追踪目标球/母球预测轨迹（碰到台边吃库反弹转折、碰到其他球时按碰撞方向转折，袋口不误反弹）
+export function tracePreviewPath(
+  balls,
+  ignoreBallIds,
+  startX,
+  startZ,
+  dirX,
+  dirZ,
+  maxLen,
+  lineY,
+  maxBounces = 2,
+  stopOnHeadOn = false
+) {
   const R = SPEC.ballRadius;
+  const D = SPEC.ballDiameter;
   const minX = -SPEC.halfW + R;
   const maxX = SPEC.halfW - R;
   const minZ = -SPEC.halfL + R;
@@ -588,6 +842,7 @@ export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, line
   const zCornerLimit = SPEC.halfL - CORNER_STRAIGHT_STOP;
   const zMiddleLimit = MIDDLE_STRAIGHT_STOP;
 
+  const ignored = new Set(ignoreBallIds || []);
   const pts = [new THREE.Vector3(startX, lineY, startZ)];
   let cx = startX;
   let cz = startZ;
@@ -596,6 +851,7 @@ export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, line
   let rem = maxLen;
 
   for (let bounce = 0; bounce <= maxBounces && rem > 1e-4; bounce++) {
+    // 1. 检测库边碰撞
     let tWall = Infinity;
     let hitAxis = null;
 
@@ -615,15 +871,75 @@ export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, line
       if (t < tWall) { tWall = t; hitAxis = 'z'; }
     }
 
-    if (!hitAxis || tWall >= rem) {
+    // 2. 检测与场上其他 ACTIVE 球的碰撞
+    let tBall = Infinity;
+    let hitBall = null;
+    if (balls && balls.length) {
+      for (let i = 0; i < balls.length; i++) {
+        const b = balls[i];
+        if (b.state !== 'ACTIVE' || ignored.has(b.id)) continue;
+        const ocx = b.x - cx;
+        const ocz = b.z - cz;
+        const proj = ocx * vx + ocz * vz;
+        if (proj <= 0) continue;
+        const perpSq = (ocx * ocx + ocz * ocz) - proj * proj;
+        if (perpSq < D * D) {
+          const tHit = proj - Math.sqrt(D * D - perpSq);
+          if (tHit > 0.0015 && tHit < tBall) {
+            tBall = tHit;
+            hitBall = b;
+          }
+        }
+      }
+    }
+
+    const nearestT = Math.min(tWall, tBall);
+    if (!Number.isFinite(nearestT) || nearestT >= rem) {
       pts.push(new THREE.Vector3(cx + vx * rem, lineY, cz + vz * rem));
       break;
     }
 
+    // 3. 先碰到其他球：在碰撞点转折
+    if (tBall < tWall && hitBall) {
+      const hx = cx + vx * tBall;
+      const hz = cz + vz * tBall;
+      if (tBall > 1e-4) pts.push(new THREE.Vector3(hx, lineY, hz));
+
+      ignored.add(hitBall.id);
+      rem -= tBall;
+      cx = hx;
+      cz = hz;
+
+      if (bounce === maxBounces || rem < 0.01) break;
+
+      const nx = hitBall.x - hx;
+      const nz = hitBall.z - hz;
+      const nLen = Math.hypot(nx, nz) || 1;
+      const nux = nx / nLen;
+      const nuz = nz / nLen;
+      const dot = vx * nux + vz * nuz;
+      const tx = vx - dot * nux;
+      const tz = vz - dot * nuz;
+      const tLen = Math.hypot(tx, tz);
+
+      if (tLen > 0.14) {
+        // 偏角碰球：沿切线方向转折
+        vx = tx / tLen;
+        vz = tz / tLen;
+      } else if (stopOnHeadOn) {
+        // 母球正撞其他球停在接触点
+        break;
+      } else {
+        // 目标球近乎正撞传球 (plant)：沿被撞球法线方向延续
+        vx = nux;
+        vz = nuz;
+      }
+      continue;
+    }
+
+    // 4. 先碰到库边：判断是否在平直库边段（袋口不误反弹）
     const hx = cx + vx * tWall;
     const hz = cz + vz * tWall;
-
-    // 检查命中点是否位于平直库边段（袋口区域只做短延伸截断，不误反弹）
     const hitsStraightCushion =
       hitAxis === 'x'
         ? (Math.abs(hz) >= zMiddleLimit && Math.abs(hz) <= zCornerLimit)
@@ -654,4 +970,112 @@ export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, line
   }
 
   return pts;
+}
+
+export function traceCushionPreviewPath(startX, startZ, dirX, dirZ, maxLen, lineY, maxBounces = 1) {
+  return tracePreviewPath(null, null, startX, startZ, dirX, dirZ, maxLen, lineY, maxBounces, false);
+}
+
+/**
+ * 将物理预演得到的 2D 折线按最大显示长度截断，转为 3D Vector3 数组
+ */
+export function truncatePreviewPath(pts2d, maxLen, lineY) {
+  if (!pts2d || pts2d.length < 2) return [];
+  const out = [new THREE.Vector3(pts2d[0][0], lineY, pts2d[0][1])];
+  let acc = 0;
+  for (let i = 1; i < pts2d.length; i++) {
+    const x0 = pts2d[i - 1][0];
+    const z0 = pts2d[i - 1][1];
+    const x1 = pts2d[i][0];
+    const z1 = pts2d[i][1];
+    const segLen = Math.hypot(x1 - x0, z1 - z0);
+    if (segLen < 1e-5) continue;
+    if (acc + segLen >= maxLen) {
+      const t = (maxLen - acc) / segLen;
+      out.push(new THREE.Vector3(x0 + (x1 - x0) * t, lineY, z0 + (z1 - z0) * t));
+      break;
+    }
+    out.push(new THREE.Vector3(x1, lineY, z1));
+    acc += segLen;
+  }
+  return out;
+}
+
+/**
+ * 更新母球停止区域贴片（射线-矩形精确裁剪到库边内侧，绝不穿透实木库边）
+ */
+export function updateClippedStopZone(cueStopZone, cx, cz, radius, isScratch, diffPreset) {
+  if (!cueStopZone) return;
+  const margin = 0.005;
+  const minX = -SPEC.halfW + margin;
+  const maxX = SPEC.halfW - margin;
+  const minZ = -SPEC.halfL + margin;
+  const maxZ = SPEC.halfL - margin;
+
+  const centerX = THREE.MathUtils.clamp(cx, minX, maxX);
+  const centerZ = THREE.MathUtils.clamp(cz, minZ, maxZ);
+  const effRadius = isScratch ? Math.min(radius, 0.072) : radius;
+
+  const yFill = 0.0020;
+  const yRing = 0.0024;
+  const segs = cueStopZone.segs;
+  const fillArr = cueStopZone.fillGeo.attributes.position.array;
+  const ringArr = cueStopZone.ringGeo.attributes.position.array;
+
+  const px = new Float32Array(segs);
+  const pz = new Float32Array(segs);
+
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const dx = Math.cos(a);
+    const dz = Math.sin(a);
+    let maxT = effRadius;
+    if (!isScratch) {
+      if (dx > 1e-6) maxT = Math.min(maxT, (maxX - centerX) / dx);
+      else if (dx < -1e-6) maxT = Math.min(maxT, (minX - centerX) / dx);
+      if (dz > 1e-6) maxT = Math.min(maxT, (maxZ - centerZ) / dz);
+      else if (dz < -1e-6) maxT = Math.min(maxT, (minZ - centerZ) / dz);
+      if (maxT < 0) maxT = 0;
+    }
+    const vx = centerX + dx * maxT;
+    const vz = centerZ + dz * maxT;
+    px[i] = vx;
+    pz[i] = vz;
+    ringArr[i * 3] = vx;
+    ringArr[i * 3 + 1] = yRing;
+    ringArr[i * 3 + 2] = vz;
+  }
+
+  for (let i = 0; i < segs; i++) {
+    const next = (i + 1) % segs;
+    const base = i * 9;
+    fillArr[base] = centerX;
+    fillArr[base + 1] = yFill;
+    fillArr[base + 2] = centerZ;
+    fillArr[base + 3] = px[i];
+    fillArr[base + 4] = yFill;
+    fillArr[base + 5] = pz[i];
+    fillArr[base + 6] = px[next];
+    fillArr[base + 7] = yFill;
+    fillArr[base + 8] = pz[next];
+  }
+
+  cueStopZone.fillGeo.attributes.position.needsUpdate = true;
+  cueStopZone.ringGeo.attributes.position.needsUpdate = true;
+
+  const fillColor = isScratch ? 0xef4444 : 0x38bdf8;
+  const ringColor = isScratch ? 0xfca5a5 : 0x7dd3fc;
+  cueStopZone.fillMat.color.setHex(fillColor);
+  cueStopZone.fillMat.opacity = isScratch ? 0.28 : diffPreset.zoneFillOpacity;
+  cueStopZone.ringMat.color.setHex(ringColor);
+  cueStopZone.ringMat.opacity = isScratch ? 0.92 : diffPreset.zoneRingOpacity;
+
+  const showDot = isScratch || diffPreset.showStopCenterDot;
+  cueStopZone.innerDot.visible = showDot;
+  if (showDot) {
+    cueStopZone.innerDot.position.set(centerX, yRing + 0.0002, centerZ);
+    cueStopZone.innerDotMat.color.setHex(isScratch ? 0xfee2e2 : 0xe0f2fe);
+  }
+
+  cueStopZone.group.visible = true;
 }
